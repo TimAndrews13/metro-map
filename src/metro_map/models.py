@@ -1,15 +1,18 @@
-"""Pydantic models for the static WMATA rail dataset.
+"""Pydantic models for static and live WMATA rail data.
 
 Two naming rules apply throughout:
 
 * The canonical route key is the GTFS ``route_id`` (``RED``, ``BLUE``, ...).
   ``line_code`` is the legacy WMATA abbreviation (``RD``, ``BL``, ...).
 * Coordinates are ``(lon, lat)`` in that order, matching GeoJSON.
+
+Static models describe the GTFS archive; live models describe normalized
+GTFS-Realtime vehicle positions and service alerts.
 """
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -24,6 +27,59 @@ from pydantic import (
 
 RouteId = Literal["RED", "BLUE", "GREEN", "YELLOW", "ORANGE", "SILVER"]
 LineCode = Literal["RD", "BL", "GR", "YL", "OR", "SV"]
+
+ServiceClass = Literal["revenue", "non_revenue", "unknown"]
+VehicleStopStatus = Literal["INCOMING_AT", "STOPPED_AT", "IN_TRANSIT_TO"]
+OccupancyStatus = Literal[
+    "EMPTY",
+    "MANY_SEATS_AVAILABLE",
+    "FEW_SEATS_AVAILABLE",
+    "STANDING_ROOM_ONLY",
+    "CRUSHED_STANDING_ROOM_ONLY",
+    "FULL",
+    "NOT_ACCEPTING_PASSENGERS",
+    "NO_DATA_AVAILABLE",
+    "NOT_BOARDABLE",
+]
+ScheduleRelationship = Literal[
+    "SCHEDULED",
+    "ADDED",
+    "UNSCHEDULED",
+    "CANCELED",
+    "REPLACEMENT",
+    "DUPLICATED",
+    "DELETED",
+    "NEW",
+]
+AlertCause = Literal[
+    "UNKNOWN_CAUSE",
+    "OTHER_CAUSE",
+    "TECHNICAL_PROBLEM",
+    "STRIKE",
+    "DEMONSTRATION",
+    "ACCIDENT",
+    "HOLIDAY",
+    "WEATHER",
+    "MAINTENANCE",
+    "CONSTRUCTION",
+    "POLICE_ACTIVITY",
+    "MEDICAL_EMERGENCY",
+    "SPECIAL_EVENT",
+]
+AlertEffect = Literal[
+    "NO_SERVICE",
+    "REDUCED_SERVICE",
+    "SIGNIFICANT_DELAYS",
+    "DETOUR",
+    "ADDITIONAL_SERVICE",
+    "MODIFIED_SERVICE",
+    "OTHER_EFFECT",
+    "UNKNOWN_EFFECT",
+    "STOP_MOVED",
+    "NO_EFFECT",
+    "ACCESSIBILITY_ISSUE",
+]
+AlertSeverity = Literal["UNKNOWN_SEVERITY", "INFO", "WARNING", "SEVERE"]
 
 ROUTE_TO_LINE: dict[RouteId, LineCode] = {
     "RED": "RD",
@@ -244,16 +300,173 @@ class StaticManifest(_FrozenModel):
         return self
 
 
+class VehiclePosition(_FrozenModel):
+    """One normalized rail vehicle position from GTFS-Realtime."""
+
+    entity_id: str = Field(min_length=1)
+    vehicle_id: str = Field(min_length=1)
+    label: str | None = None
+    trip_id: str | None = None
+    route_id: RouteId | None = None
+    raw_route_id: str | None = None
+    service_class: ServiceClass
+    direction_id: Literal[0, 1] | None = None
+    lat: Latitude
+    lon: Longitude
+    bearing: float | None = Field(default=None, ge=0, le=360)
+    speed: float | None = Field(default=None, ge=0)
+    stop_id: str | None = None
+    current_stop_sequence: int | None = Field(default=None, ge=0)
+    current_status: VehicleStopStatus | None = None
+    occupancy_status: OccupancyStatus | None = None
+    schedule_relationship: ScheduleRelationship | None = None
+    timestamp: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def _check_service_class(self) -> VehiclePosition:
+        if (self.route_id is not None) != (self.service_class == "revenue"):
+            raise ValueError("route_id is required for revenue vehicles and forbidden otherwise")
+        return self
+
+    def to_geojson_feature(self) -> dict[str, Any]:
+        return {
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [self.lon, self.lat]},
+            "properties": {
+                "entity_id": self.entity_id,
+                "vehicle_id": self.vehicle_id,
+                "label": self.label,
+                "trip_id": self.trip_id,
+                "route_id": self.route_id,
+                "line_code": ROUTE_TO_LINE[self.route_id] if self.route_id else None,
+                "raw_route_id": self.raw_route_id,
+                "service_class": self.service_class,
+                "direction_id": self.direction_id,
+                "bearing": self.bearing,
+                "speed": self.speed,
+                "stop_id": self.stop_id,
+                "current_stop_sequence": self.current_stop_sequence,
+                "current_status": self.current_status,
+                "occupancy_status": self.occupancy_status,
+                "schedule_relationship": self.schedule_relationship,
+                "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+            },
+        }
+
+
+class AlertPeriod(_FrozenModel):
+    """One GTFS-Realtime alert time range."""
+
+    start: AwareDatetime | None = None
+    end: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def _check_order(self) -> AlertPeriod:
+        if self.start is not None and self.end is not None and self.end < self.start:
+            raise ValueError("alert period end must not be before start")
+        return self
+
+
+class AlertInformedEntity(_FrozenModel):
+    """One entity targeted by a service alert."""
+
+    agency_id: str | None = None
+    route_id: RouteId | None = None
+    raw_route_id: str | None = None
+    route_type: int | None = None
+    trip_id: str | None = None
+    stop_id: str | None = None
+    direction_id: Literal[0, 1] | None = None
+
+
+class ServiceAlert(_FrozenModel):
+    """One normalized rail service alert."""
+
+    alert_id: str = Field(min_length=1)
+    header_text: str = ""
+    description_text: str = ""
+    url: str | None = None
+    cause: AlertCause | None = None
+    effect: AlertEffect | None = None
+    severity_level: AlertSeverity | None = None
+    active_periods: tuple[AlertPeriod, ...] = ()
+    informed_entities: tuple[AlertInformedEntity, ...] = ()
+    route_ids: tuple[RouteId, ...] = ()
+    trip_ids: tuple[str, ...] = ()
+    stop_ids: tuple[str, ...] = ()
+
+    @field_validator("route_ids")
+    @classmethod
+    def _normalize_routes(cls, routes: tuple[RouteId, ...]) -> tuple[RouteId, ...]:
+        return tuple(sorted(set(routes), key=ROUTE_ORDER.__getitem__))
+
+    @field_validator("trip_ids", "stop_ids")
+    @classmethod
+    def _normalize_ids(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(sorted(set(values)))
+
+    def is_active_at(self, moment: datetime) -> bool:
+        """Return whether the alert applies at an aware ``moment``."""
+        if not self.active_periods:
+            return True
+        for period in self.active_periods:
+            if period.start is not None and moment < period.start:
+                continue
+            if period.end is not None and moment > period.end:
+                continue
+            return True
+        return False
+
+
+class _LiveFeed(_FrozenModel):
+    """Shared freshness metadata for a normalized realtime feed."""
+
+    feed_timestamp: AwareDatetime | None = None
+    received_at: AwareDatetime
+    stale: bool
+    age_seconds: float | None = Field(default=None, ge=0)
+    skipped: int = Field(default=0, ge=0)
+
+
+class VehicleFeed(_LiveFeed):
+    """Normalized vehicle positions plus feed freshness."""
+
+    vehicles: tuple[VehiclePosition, ...] = ()
+
+    @property
+    def revenue_count(self) -> int:
+        return sum(1 for vehicle in self.vehicles if vehicle.service_class == "revenue")
+
+
+class AlertFeed(_LiveFeed):
+    """Normalized service alerts plus feed freshness."""
+
+    alerts: tuple[ServiceAlert, ...] = ()
+
+
 __all__ = [
     "LINE_TO_ROUTE",
     "ROUTE_ORDER",
     "ROUTE_TO_LINE",
+    "AlertCause",
+    "AlertEffect",
+    "AlertFeed",
+    "AlertInformedEntity",
+    "AlertPeriod",
+    "AlertSeverity",
     "LineCode",
+    "OccupancyStatus",
     "Platform",
     "Route",
     "RouteId",
+    "ScheduleRelationship",
+    "ServiceAlert",
+    "ServiceClass",
     "Shape",
     "StaticCounts",
     "StaticManifest",
     "Station",
+    "VehicleFeed",
+    "VehiclePosition",
+    "VehicleStopStatus",
 ]
