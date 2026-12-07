@@ -16,6 +16,11 @@ load_dotenv(PROJECT_ROOT / ".env")
 WMATA_BASE_URL = "https://api.wmata.com"
 USER_AGENT = "metro-map/0.1 (Phase 1 probe)"
 
+RAIL_STATIC_URL = f"{WMATA_BASE_URL}/gtfs/rail-gtfs-static.zip"
+RAIL_STATIC_FILENAME = "rail-gtfs-static.zip"
+RAIL_STATIC_PATH = DATA_DIR / RAIL_STATIC_FILENAME
+STATIC_DIR = DATA_DIR / "static"
+
 
 def get_api_key() -> str | None:
     """Return the WMATA API key from the environment, if set."""
