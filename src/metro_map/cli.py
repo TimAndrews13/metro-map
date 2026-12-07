@@ -8,6 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from metro_map.api import LiveConfigError, run_live_server
 from metro_map.probe import run_probe
 from metro_map.wmata.static import StaticError, build_static, fetch_static
 
@@ -96,6 +97,40 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="Emit the manifest as JSON.",
     )
+
+    run = subparsers.add_parser(
+        "run",
+        help="Poll WMATA and serve GET /api/live.",
+    )
+    run.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host (default: 127.0.0.1).",
+    )
+    run.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Bind port (default: 8000).",
+    )
+    run.add_argument(
+        "--static-dir",
+        type=Path,
+        default=None,
+        help="Static artifact directory (default: data/static).",
+    )
+    run.add_argument(
+        "--vehicle-interval",
+        type=float,
+        default=15.0,
+        help="Vehicle poll interval in seconds (default: 15).",
+    )
+    run.add_argument(
+        "--alert-interval",
+        type=float,
+        default=60.0,
+        help="Alert poll interval in seconds (default: 60).",
+    )
     return parser
 
 
@@ -142,6 +177,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"stop times:      {counts.stop_times}")
             print(f"output:          {args.output or 'data/static'}")
         return 0
+
+    if args.command == "run":
+        try:
+            return run_live_server(
+                host=args.host,
+                port=args.port,
+                static_dir=args.static_dir,
+                vehicle_interval=args.vehicle_interval,
+                alert_interval=args.alert_interval,
+            )
+        except LiveConfigError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
     parser.error(f"unknown command: {args.command}")
     return 2

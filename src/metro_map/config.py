@@ -21,6 +21,9 @@ RAIL_STATIC_FILENAME = "rail-gtfs-static.zip"
 RAIL_STATIC_PATH = DATA_DIR / RAIL_STATIC_FILENAME
 STATIC_DIR = DATA_DIR / "static"
 
+RAIL_VEHICLE_POSITIONS_PATH = "/gtfs/rail-gtfsrt-vehiclepositions.pb"
+RAIL_ALERTS_PATH = "/gtfs/rail-gtfsrt-alerts.pb"
+
 
 def get_api_key() -> str | None:
     """Return the WMATA API key from the environment, if set."""

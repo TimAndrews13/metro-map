@@ -444,6 +444,29 @@ class AlertFeed(_LiveFeed):
     alerts: tuple[ServiceAlert, ...] = ()
 
 
+class FeedStatus(_FrozenModel):
+    """Freshness and failure state for one last-good feed."""
+
+    available: bool
+    stale: bool
+    feed_timestamp: AwareDatetime | None = None
+    updated_at: AwareDatetime | None = None
+    age_seconds: float | None = Field(default=None, ge=0)
+    consecutive_failures: int = Field(default=0, ge=0)
+    last_error: str | None = None
+
+
+class LiveSnapshot(_FrozenModel):
+    """The current last-good live state served by ``GET /api/live``."""
+
+    generated_at: AwareDatetime
+    stale: bool
+    vehicles: tuple[VehiclePosition, ...] = ()
+    vehicle_status: FeedStatus
+    alerts: tuple[ServiceAlert, ...] = ()
+    alert_status: FeedStatus
+
+
 __all__ = [
     "LINE_TO_ROUTE",
     "ROUTE_ORDER",
@@ -454,7 +477,9 @@ __all__ = [
     "AlertInformedEntity",
     "AlertPeriod",
     "AlertSeverity",
+    "FeedStatus",
     "LineCode",
+    "LiveSnapshot",
     "OccupancyStatus",
     "Platform",
     "Route",

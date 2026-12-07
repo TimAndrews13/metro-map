@@ -11,7 +11,11 @@ from typing import Any, Literal
 
 from google.transit import gtfs_realtime_pb2
 
-from metro_map.config import get_api_key
+from metro_map.config import (
+    RAIL_ALERTS_PATH,
+    RAIL_VEHICLE_POSITIONS_PATH,
+    get_api_key,
+)
 from metro_map.wmata.client import WmataClient
 
 ProbeKind = Literal["json", "protobuf", "zip"]
@@ -39,7 +43,7 @@ ENDPOINTS: tuple[Endpoint, ...] = (
     Endpoint("rail.incidents", "/Incidents.svc/json/Incidents", "json", "Rail incidents"),
     Endpoint(
         "rt.rail.vehicles",
-        "/gtfs/rail-gtfsrt-vehiclepositions.pb",
+        RAIL_VEHICLE_POSITIONS_PATH,
         "protobuf",
         "Rail vehicle positions",
     ),
@@ -49,7 +53,7 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "protobuf",
         "Rail trip updates",
     ),
-    Endpoint("rt.rail.alerts", "/gtfs/rail-gtfsrt-alerts.pb", "protobuf", "Rail alerts"),
+    Endpoint("rt.rail.alerts", RAIL_ALERTS_PATH, "protobuf", "Rail alerts"),
     Endpoint("static.rail", "/gtfs/rail-gtfs-static.zip", "zip", "Rail GTFS archive"),
 )
 
