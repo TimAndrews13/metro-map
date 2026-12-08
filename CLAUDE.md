@@ -1,4 +1,4 @@
-# AGENTS.md
+# CLAUDE.md
 
 Project instructions for the metro-map repository.
 

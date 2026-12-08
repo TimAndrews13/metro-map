@@ -1,5 +1,5 @@
 ---
-name: WMATA Rail API
+name: wmata-api
 description: Reference for WMATA rail endpoints, GTFS-RT feeds, authentication, rate limits, field mappings, and Phase 1 conventions. Use when fetching, decoding, or normalizing WMATA rail data.
 ---
 
