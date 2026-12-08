@@ -21,6 +21,14 @@ RAIL_STATIC_FILENAME = "rail-gtfs-static.zip"
 RAIL_STATIC_PATH = DATA_DIR / RAIL_STATIC_FILENAME
 STATIC_DIR = DATA_DIR / "static"
 
+# GTFS calendar dates are local service days in this time zone.
+SERVICE_TIMEZONE = "America/New_York"
+# How often `run` asks WMATA whether a new static feed has been published. The
+# check is a conditional GET, so an unchanged feed costs an empty 304 response.
+STATIC_CHECK_INTERVAL_SECONDS = 6 * 60 * 60
+# A static feed whose end date is this many days away or fewer is "expiring".
+STATIC_EXPIRING_WITHIN_DAYS = 2
+
 RAIL_VEHICLE_POSITIONS_PATH = "/gtfs/rail-gtfsrt-vehiclepositions.pb"
 RAIL_ALERTS_PATH = "/gtfs/rail-gtfsrt-alerts.pb"
 

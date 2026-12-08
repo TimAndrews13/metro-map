@@ -456,6 +456,28 @@ class FeedStatus(_FrozenModel):
     last_error: str | None = None
 
 
+StaticState = Literal["valid", "expiring", "expired", "unknown"]
+
+
+class StaticStatus(_FrozenModel):
+    """Validity of the static GTFS feed behind the served station/line layers.
+
+    ``state`` compares ``feed_end_date`` with ``service_date``, today's date in
+    the GTFS service time zone. ``last_check_error`` is the most recent failed
+    refresh; the layers keep serving the previous feed when it is set.
+    """
+
+    state: StaticState
+    service_date: date
+    feed_start_date: date | None = None
+    feed_end_date: date | None = None
+    archive_sha256: Sha256 | None = None
+    downloaded_at: AwareDatetime | None = None
+    loaded_at: AwareDatetime
+    last_checked_at: AwareDatetime | None = None
+    last_check_error: str | None = None
+
+
 class LiveSnapshot(_FrozenModel):
     """The current last-good live state served by ``GET /api/live``."""
 
@@ -490,6 +512,8 @@ __all__ = [
     "Shape",
     "StaticCounts",
     "StaticManifest",
+    "StaticState",
+    "StaticStatus",
     "Station",
     "VehicleFeed",
     "VehiclePosition",

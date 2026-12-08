@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from metro_map.api import LiveConfigError, run_live_server
+from metro_map.config import STATIC_CHECK_INTERVAL_SECONDS, STATIC_DIR
 from metro_map.probe import run_probe
+from metro_map.static_layers import StaticLayerError, StaticLayers
 from metro_map.wmata.static import StaticError, build_static, fetch_static
+from metro_map.wmata.static_refresh import refresh_static
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -98,6 +102,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit the manifest as JSON.",
     )
 
+    refresh = subparsers.add_parser(
+        "refresh-static",
+        help="Download, build, and promote a new rail GTFS feed if WMATA has one.",
+    )
+    refresh.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Artifact directory (default: data/static).",
+    )
+    refresh.add_argument(
+        "--force",
+        action="store_true",
+        help="Download even if WMATA reports the feed is unchanged.",
+    )
+    refresh.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Download timeout in seconds (default: 60).",
+    )
+
     run = subparsers.add_parser(
         "run",
         help="Poll WMATA and serve GET /api/live.",
@@ -130,6 +156,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=60.0,
         help="Alert poll interval in seconds (default: 60).",
+    )
+    run.add_argument(
+        "--static-check-interval",
+        type=float,
+        default=STATIC_CHECK_INTERVAL_SECONDS,
+        help=(
+            "Seconds between checks for a new static feed "
+            f"(default: {STATIC_CHECK_INTERVAL_SECONDS:.0f}, i.e. 6 hours)."
+        ),
     )
     return parser
 
@@ -178,7 +213,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"output:          {args.output or 'data/static'}")
         return 0
 
+    if args.command == "refresh-static":
+        try:
+            result = refresh_static(output_dir=args.output, force=args.force, timeout=args.timeout)
+        except StaticError as exc:
+            print(f"error: {exc}; previous static feed left in place", file=sys.stderr)
+            return 1
+        output = args.output or STATIC_DIR
+        try:
+            status = StaticLayers.from_directory(output).status()
+        except StaticLayerError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        manifest = result.manifest
+        print(f"outcome:  {result.outcome.replace('_', ' ')}")
+        print(f"feed:     {manifest.feed_start_date} to {manifest.feed_end_date} ({status.state})")
+        print(f"sha256:   {manifest.archive_sha256}")
+        print(f"output:   {output}")
+        return 0
+
     if args.command == "run":
+        _configure_logging()
         try:
             return run_live_server(
                 host=args.host,
@@ -186,6 +241,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 static_dir=args.static_dir,
                 vehicle_interval=args.vehicle_interval,
                 alert_interval=args.alert_interval,
+                static_check_interval=args.static_check_interval,
             )
         except LiveConfigError as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -193,6 +249,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser.error(f"unknown command: {args.command}")
     return 2
+
+
+def _configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    # httpx logs every request URL at INFO; keep the terminal to our own events.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 if __name__ == "__main__":

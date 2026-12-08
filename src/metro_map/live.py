@@ -7,6 +7,7 @@ next success clears the failure state.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -26,6 +27,8 @@ from metro_map.wmata.realtime import (
     parse_alerts,
     parse_vehicle_positions,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_ERROR_LENGTH = 500
 
@@ -144,6 +147,7 @@ class LivePoller:
     def __init__(self, client: WmataClient, store: LiveSnapshotStore) -> None:
         self._client = client
         self._store = store
+        self._failures = {"vehicle": 0, "alert": 0}
 
     def poll_once(self) -> PollResult:
         return PollResult(
@@ -156,9 +160,12 @@ class LivePoller:
             payload = self._fetch(RAIL_VEHICLE_POSITIONS_PATH)
             feed = parse_vehicle_positions(payload)
         except Exception as exc:  # noqa: BLE001 - one failed poll must not stop the service
-            self._store.record_vehicle_failure(_describe_error(exc))
+            error = _describe_error(exc)
+            self._store.record_vehicle_failure(error)
+            self._log_failure("vehicle", error)
             return False
         self._store.update_vehicles(feed)
+        self._log_success("vehicle")
         return True
 
     def poll_alerts(self) -> bool:
@@ -166,9 +173,12 @@ class LivePoller:
             payload = self._fetch(RAIL_ALERTS_PATH)
             feed = parse_alerts(payload)
         except Exception as exc:  # noqa: BLE001 - one failed poll must not stop the service
-            self._store.record_alert_failure(_describe_error(exc))
+            error = _describe_error(exc)
+            self._store.record_alert_failure(error)
+            self._log_failure("alert", error)
             return False
         self._store.update_alerts(feed)
+        self._log_success("alert")
         return True
 
     def run_forever(
@@ -196,6 +206,22 @@ class LivePoller:
                 next_alert = time.monotonic() + alert_interval
             wake_at = min(next_vehicle, next_alert)
             stop.wait(max(0.0, wake_at - time.monotonic()))
+
+    def _log_failure(self, feed: str, error: str) -> None:
+        """Warn when a feed starts failing; later failures in a row log at debug."""
+        self._failures[feed] += 1
+        if self._failures[feed] == 1:
+            logger.warning("%s feed poll failed, keeping last good data: %s", feed, error)
+        else:
+            logger.debug(
+                "%s feed poll failed again (%d in a row): %s", feed, self._failures[feed], error
+            )
+
+    def _log_success(self, feed: str) -> None:
+        failures = self._failures[feed]
+        if failures:
+            logger.info("%s feed recovered after %d failed poll(s)", feed, failures)
+        self._failures[feed] = 0
 
     def _fetch(self, path: str) -> bytes:
         response, payload = self._client.get_bytes(path)

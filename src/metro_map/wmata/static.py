@@ -135,34 +135,73 @@ def fetch_static(
     part = target.with_name(f"{target.name}.part")
 
     try:
-        with (
-            httpx.Client(
-                timeout=timeout,
-                follow_redirects=True,
-                headers={"api_key": key, "User-Agent": USER_AGENT},
-            ) as client,
-            client.stream(
-                "GET",
-                RAIL_STATIC_URL,
-                headers={"Accept": "application/zip, application/octet-stream"},
-            ) as response,
-        ):
-            if response.status_code >= 400:
-                raise StaticFetchError(f"GTFS download failed with HTTP {response.status_code}")
-            with part.open("wb") as handle:
-                for chunk in response.iter_bytes():
-                    handle.write(chunk)
-        if part.stat().st_size == 0:
-            raise StaticFetchError("GTFS download returned an empty archive")
+        download_archive(key, part, timeout=timeout)
         os.replace(part, target)
     except StaticFetchError:
         part.unlink(missing_ok=True)
         raise
-    except (httpx.HTTPError, OSError) as exc:
+    except OSError as exc:
         part.unlink(missing_ok=True)
         raise StaticFetchError(f"GTFS download failed: {exc}") from exc
 
     return target
+
+
+@dataclass(frozen=True)
+class CacheValidators:
+    """HTTP cache validators WMATA returned with a downloaded archive."""
+
+    etag: str | None = None
+    last_modified: str | None = None
+
+
+def download_archive(
+    api_key: str,
+    destination: Path,
+    *,
+    validators: CacheValidators | None = None,
+    timeout: float = 60.0,
+) -> CacheValidators | None:
+    """Stream the rail GTFS archive to ``destination``.
+
+    With ``validators`` the request is conditional. Returns ``None`` when WMATA
+    answers ``304 Not Modified`` (``destination`` is not written); otherwise
+    returns the validators of the new archive. The caller owns ``destination``
+    and must remove it if it is not used.
+    """
+    headers = {"Accept": "application/zip, application/octet-stream"}
+    if validators is not None:
+        if validators.etag:
+            headers["If-None-Match"] = validators.etag
+        if validators.last_modified:
+            headers["If-Modified-Since"] = validators.last_modified
+
+    try:
+        with (
+            httpx.Client(
+                timeout=timeout,
+                follow_redirects=True,
+                headers={"api_key": api_key, "User-Agent": USER_AGENT},
+            ) as client,
+            client.stream("GET", RAIL_STATIC_URL, headers=headers) as response,
+        ):
+            if response.status_code == 304:
+                return None
+            if response.status_code >= 400:
+                raise StaticFetchError(f"GTFS download failed with HTTP {response.status_code}")
+            with destination.open("wb") as handle:
+                for chunk in response.iter_bytes():
+                    handle.write(chunk)
+            result = CacheValidators(
+                etag=response.headers.get("etag") or None,
+                last_modified=response.headers.get("last-modified") or None,
+            )
+    except (httpx.HTTPError, OSError) as exc:
+        raise StaticFetchError(f"GTFS download failed: {exc}") from exc
+
+    if destination.stat().st_size == 0:
+        raise StaticFetchError("GTFS download returned an empty archive")
+    return result
 
 
 def build_static(
@@ -782,10 +821,12 @@ __all__ = [
     "ARTIFACT_MANIFEST",
     "ARTIFACT_STATIONS",
     "DC_BBOX",
+    "CacheValidators",
     "StaticDataError",
     "StaticDataset",
     "StaticError",
     "StaticFetchError",
     "build_static",
+    "download_archive",
     "fetch_static",
 ]

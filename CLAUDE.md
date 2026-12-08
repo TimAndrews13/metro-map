@@ -30,7 +30,8 @@ uv run metro-map probe        # hit every rail endpoint once
 uv run metro-map probe --dry-run
 uv run metro-map fetch-static  # download the rail GTFS archive
 uv run metro-map build-static  # write static GeoJSON/index artifacts
-uv run metro-map run           # poll WMATA and serve GET /api/live
+uv run metro-map refresh-static  # fetch+build+promote a new feed only if WMATA has one
+uv run metro-map run           # refresh static, poll WMATA, serve GET /api/live
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src
@@ -70,3 +71,12 @@ uv run pytest
 vehicle positions plus alerts with a fixed station/line GeoJSON layer. A failed
 upstream poll must keep the last good snapshot and mark it stale instead of
 crashing.
+
+## Static feed freshness
+
+WMATA's rail GTFS feed covers only about ten days (`feed_info.txt`). `run`
+refreshes it at startup and every 6 hours with a conditional GET (WMATA returns
+304 when unchanged). A new feed is built in strict mode in a staging directory
+and promoted only if the build succeeds; otherwise the previous feed keeps
+serving. `/api/live` reports this in `static_status`, separately from the live
+`stale` flag.
