@@ -246,3 +246,24 @@ def test_cli_registers_refresh_static_and_check_interval() -> None:
     run = parser.parse_args(["run", "--static-check-interval", "600"])
     assert run.static_check_interval == 600.0
     assert parser.parse_args(["run"]).static_check_interval == 6 * 60 * 60
+
+
+@respx.mock
+def test_build_from_older_code_is_rebuilt_even_if_feed_is_unchanged(
+    tmp_path: Path, paths: tuple[Path, Path]
+) -> None:
+    archive, output = paths
+    route = respx.get(RAIL_STATIC_URL).mock(return_value=ok(feed_bytes(tmp_path, "v1")))
+    refresh_static(archive_path=archive, output_dir=output)
+    # Simulate a build made before corridors existed.
+    (output / "rail-corridors.geojson").unlink()
+    manifest_path = output / "static-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["artifacts"] = ["rail-stations.geojson", "rail-lines.geojson", "rail-index.json"]
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = refresh_static(archive_path=archive, output_dir=output)
+
+    assert result.outcome == "updated"  # same archive bytes, but rebuilt
+    assert "If-None-Match" not in route.calls.last.request.headers
+    assert (output / "rail-corridors.geojson").exists()

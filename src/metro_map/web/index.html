@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>metro-map: live rail</title>
+    <!-- MapLibre is pinned to an exact version; bump deliberately. -->
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.21.0/dist/maplibre-gl.css" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <div id="map" aria-label="Live map of the DC rail system"></div>
+
+    <section id="legend" class="card" aria-label="Lines">
+      <button class="card-toggle" type="button" aria-expanded="true">Lines</button>
+      <ul id="legend-lines" class="card-body"></ul>
+    </section>
+
+    <section id="alerts" class="card" aria-label="Service alerts" hidden>
+      <button class="card-toggle" type="button" aria-expanded="true">
+        Alerts <span id="alert-count" class="count"></span>
+      </button>
+      <ul id="alert-list" class="card-body"></ul>
+    </section>
+
+    <footer id="status" class="card" role="status" aria-live="polite">
+      <span id="status-time">Loading…</span>
+      <span id="status-trains"></span>
+      <span id="status-badges"></span>
+    </footer>
+  </body>
+</html>

@@ -147,13 +147,18 @@ class Station(_FrozenModel):
     lon: Longitude
     route_ids: tuple[RouteId, ...] = Field(min_length=1)
     platform_ids: tuple[PlatformId, ...] = ()
+    terminal_for: tuple[RouteId, ...] = ()
+    # True where lines meet or split: the track segments touching the station
+    # do not all carry the same set of lines. Stations on shared track that
+    # every line runs straight through (e.g. Foggy Bottom) are not transfers.
+    is_transfer: bool = False
 
     @field_validator("codes")
     @classmethod
     def _normalize_codes(cls, codes: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(sorted(set(codes)))
 
-    @field_validator("route_ids")
+    @field_validator("route_ids", "terminal_for")
     @classmethod
     def _normalize_routes(cls, routes: tuple[RouteId, ...]) -> tuple[RouteId, ...]:
         return tuple(sorted(set(routes), key=ROUTE_ORDER.__getitem__))
@@ -169,6 +174,8 @@ class Station(_FrozenModel):
                 "route_ids": list(self.route_ids),
                 "line_codes": [ROUTE_TO_LINE[route] for route in self.route_ids],
                 "platform_ids": list(self.platform_ids),
+                "is_transfer": self.is_transfer,
+                "terminal_for": list(self.terminal_for),
             },
         }
 
@@ -256,6 +263,52 @@ class Shape(_FrozenModel):
                 "point_count": self.point_count,
             },
         }
+
+
+class CorridorSegment(_FrozenModel):
+    """One station-to-station piece of track and every route that runs on it.
+
+    ``points`` run in the direction-0 travel direction of the routes, so every
+    segment along a corridor is drawn the same way. Renderers offset each route
+    by :meth:`slot` line widths to draw shared track as parallel bands.
+    """
+
+    from_station_id: StationId
+    to_station_id: StationId
+    route_ids: tuple[RouteId, ...] = Field(min_length=1)
+    points: tuple[tuple[Longitude, Latitude], ...] = Field(min_length=2)
+
+    @field_validator("route_ids")
+    @classmethod
+    def _normalize_routes(cls, routes: tuple[RouteId, ...]) -> tuple[RouteId, ...]:
+        return tuple(sorted(set(routes), key=ROUTE_ORDER.__getitem__))
+
+    @property
+    def segment_id(self) -> str:
+        return f"{self.from_station_id}__{self.to_station_id}"
+
+    def slot(self, route_id: RouteId) -> float:
+        """Position of ``route_id`` across the band, centred on zero."""
+        return self.route_ids.index(route_id) - (len(self.route_ids) - 1) / 2
+
+    def to_geojson_features(self) -> list[dict[str, Any]]:
+        coordinates = [[lon, lat] for lon, lat in self.points]
+        return [
+            {
+                "type": "Feature",
+                "geometry": {"type": "LineString", "coordinates": coordinates},
+                "properties": {
+                    "segment_id": self.segment_id,
+                    "from_station_id": self.from_station_id,
+                    "to_station_id": self.to_station_id,
+                    "route_id": route_id,
+                    "line_code": ROUTE_TO_LINE[route_id],
+                    "slot": self.slot(route_id),
+                    "route_count": len(self.route_ids),
+                },
+            }
+            for route_id in self.route_ids
+        ]
 
 
 class StaticCounts(_FrozenModel):
@@ -499,6 +552,7 @@ __all__ = [
     "AlertInformedEntity",
     "AlertPeriod",
     "AlertSeverity",
+    "CorridorSegment",
     "FeedStatus",
     "LineCode",
     "LiveSnapshot",

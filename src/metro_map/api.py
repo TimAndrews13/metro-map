@@ -8,6 +8,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 
 from metro_map.config import STATIC_CHECK_INTERVAL_SECONDS, STATIC_DIR, get_api_key
 from metro_map.live import LivePoller, LiveSnapshotStore
@@ -19,6 +20,9 @@ from metro_map.static_layers import (
     warn_if_expiring,
 )
 from metro_map.wmata.client import WmataClient
+
+# The map page: plain HTML/JS/CSS, no build step, shipped inside the package.
+WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
 class LiveConfigError(Exception):
@@ -49,13 +53,30 @@ def create_app(
 
     @app.get("/api/live")
     def live() -> dict[str, Any]:
+        """Live trains and alerts. Fetch the map layers once from /api/static."""
         payload = store.snapshot().model_dump(mode="json")
-        stations, lines = static_layers.layers()
-        payload["stations"] = stations
-        payload["lines"] = lines
         payload["static_status"] = static_layers.status().model_dump(mode="json")
         return payload
 
+    @app.get("/api/static")
+    def static() -> dict[str, Any]:
+        """Stations, lines, corridors, and lookup tables for the current feed.
+
+        Clients re-fetch this when ``static_status.archive_sha256`` changes in
+        /api/live.
+        """
+        bundle = static_layers.layers()
+        return {
+            "stations": bundle.stations,
+            "lines": bundle.lines,
+            "corridors": bundle.corridors,
+            "routes": bundle.index["routes"],
+            "platforms": bundle.index["platforms"],
+            "static_status": static_layers.status().model_dump(mode="json"),
+        }
+
+    # API routes are registered first, so they take precedence over the page.
+    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
     return app
 
 

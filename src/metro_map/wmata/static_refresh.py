@@ -37,6 +37,7 @@ from metro_map.models import StaticManifest, StaticState
 from metro_map.wmata.gtfs import GtfsError
 from metro_map.wmata.static import (
     ARTIFACT_MANIFEST,
+    ARTIFACTS,
     CacheValidators,
     StaticDataError,
     StaticFetchError,
@@ -125,9 +126,12 @@ def refresh_static(
     output = Path(output_dir) if output_dir is not None else STATIC_DIR
     meta = validators_path(archive)
     current = read_manifest(output)
+    # A build from an older version of this code may lack artifacts this
+    # version serves (e.g. corridors); treat it as missing so it is rebuilt.
+    complete = current is not None and _is_complete(current, output)
 
     # Only ask "has it changed?" when there is a complete build to fall back on.
-    conditional = None if force or current is None or not archive.exists() else _read(meta)
+    conditional = None if force or not complete or not archive.exists() else _read(meta)
 
     archive.parent.mkdir(parents=True, exist_ok=True)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -147,7 +151,11 @@ def refresh_static(
         except GtfsError as exc:
             raise StaticDataError(f"downloaded GTFS archive is invalid: {exc}") from exc
 
-        if current is not None and dataset.manifest.archive_sha256 == current.archive_sha256:
+        if (
+            current is not None
+            and complete
+            and dataset.manifest.archive_sha256 == current.archive_sha256
+        ):
             _write(meta, received)
             return RefreshResult(outcome="unchanged", manifest=current)
 
@@ -160,6 +168,13 @@ def refresh_static(
     finally:
         part.unlink(missing_ok=True)
         _remove_tree(staging)
+
+
+def _is_complete(manifest: StaticManifest, output: Path) -> bool:
+    """Whether ``output`` holds every artifact the current code produces."""
+    return tuple(manifest.artifacts) == ARTIFACTS and all(
+        (output / name).is_file() for name in ARTIFACTS
+    )
 
 
 def _swap_directory(staging: Path, output: Path) -> None:

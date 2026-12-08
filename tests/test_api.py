@@ -87,8 +87,29 @@ def write_static_layers(tmp_path: Path) -> tuple[Path, dict[str, Any], dict[str,
             }
         ],
     }
+    corridors: dict[str, Any] = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[-77.0, 38.9], [-77.01, 38.91]],
+                },
+                "properties": {"route_id": "RED", "slot": 0, "route_count": 1},
+            }
+        ],
+    }
+    index: dict[str, Any] = {
+        "schema_version": 1,
+        "routes": {"RED": {"line_code": "RD", "short_name": "R", "color": "#C80F2D"}},
+        "stations": {"STN_A01": {"name": "Metro Center"}},
+        "platforms": {"PF_A01_1": {"station_id": "STN_A01", "name": "Metro Center"}},
+    }
     (directory / "rail-stations.geojson").write_text(json.dumps(stations))
     (directory / "rail-lines.geojson").write_text(json.dumps(lines))
+    (directory / "rail-corridors.geojson").write_text(json.dumps(corridors))
+    (directory / "rail-index.json").write_text(json.dumps(index))
     return directory, stations, lines
 
 
@@ -111,8 +132,17 @@ def test_live_endpoint_returns_snapshot_and_layers(tmp_path: Path) -> None:
     assert body["vehicles"][0]["vehicle_id"] == "100"
     assert body["vehicles"][0]["route_id"] == "RED"
     assert body["alerts"][0]["alert_id"] == "alert-1"
-    assert body["stations"] == stations
-    assert body["lines"] == lines
+    # Map layers moved to /api/static, so the 15-second poll stays small.
+    assert "stations" not in body
+    assert "lines" not in body
+
+    static = client.get("/api/static").json()
+    assert static["stations"] == stations
+    assert static["lines"] == lines
+    assert static["corridors"]["features"][0]["properties"]["route_id"] == "RED"
+    assert static["routes"]["RED"]["short_name"] == "R"
+    assert static["platforms"]["PF_A01_1"]["station_id"] == "STN_A01"
+    assert static["static_status"]["state"] == "unknown"
 
 
 def test_live_endpoint_keeps_last_good_vehicles_after_failure(tmp_path: Path) -> None:
@@ -149,8 +179,9 @@ def test_live_endpoint_without_data_is_empty_and_stale(tmp_path: Path) -> None:
     assert body["alerts"] == []
     assert body["vehicle_status"]["available"] is False
     assert body["alert_status"]["available"] is False
-    assert body["stations"] == stations
-    assert body["lines"] == lines
+    static = client.get("/api/static").json()
+    assert static["stations"] == stations
+    assert static["lines"] == lines
 
 
 def test_create_app_requires_station_layer(tmp_path: Path) -> None:
@@ -193,3 +224,33 @@ def test_cli_registers_run_command() -> None:
     assert args.port == 9000
     assert args.vehicle_interval == 5.0
     assert args.alert_interval == 30.0
+
+
+def test_root_serves_the_map_page(tmp_path: Path) -> None:
+    directory, _, _ = write_static_layers(tmp_path)
+    client = TestClient(api.create_app(LiveSnapshotStore(), static_dir=directory))
+
+    page = client.get("/")
+    assert page.status_code == 200
+    assert page.headers["content-type"].startswith("text/html")
+    assert '<script type="module" src="/app.js">' in page.text
+
+    for asset, content_type in (("/app.js", "javascript"), ("/style.css", "text/css")):
+        response = client.get(asset)
+        assert response.status_code == 200, asset
+        assert content_type in response.headers["content-type"], asset
+
+
+def test_unknown_api_path_is_a_404(tmp_path: Path) -> None:
+    directory, _, _ = write_static_layers(tmp_path)
+    client = TestClient(api.create_app(LiveSnapshotStore(), static_dir=directory))
+
+    assert client.get("/api/does-not-exist").status_code == 404
+
+
+def test_page_never_references_wmata_or_the_api_key() -> None:
+    # The browser must only talk to this server; the key stays server-side.
+    for name in ("index.html", "app.js", "style.css"):
+        text = (api.WEB_DIR / name).read_text(encoding="utf-8").lower()
+        assert "api.wmata.com" not in text, name
+        assert "api_key" not in text, name

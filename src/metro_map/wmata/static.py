@@ -15,7 +15,9 @@ discarded after station-line membership is computed.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
+import math
 import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -36,6 +38,7 @@ from metro_map.config import (
 from metro_map.models import (
     ROUTE_ORDER,
     ROUTE_TO_LINE,
+    CorridorSegment,
     Platform,
     Route,
     RouteId,
@@ -70,8 +73,18 @@ SCHEMA_VERSION = 1
 ARTIFACT_STATIONS = "rail-stations.geojson"
 ARTIFACT_LINES = "rail-lines.geojson"
 ARTIFACT_INDEX = "rail-index.json"
+ARTIFACT_CORRIDORS = "rail-corridors.geojson"
 ARTIFACT_MANIFEST = "static-manifest.json"
-ARTIFACTS: tuple[str, ...] = (ARTIFACT_STATIONS, ARTIFACT_LINES, ARTIFACT_INDEX)
+ARTIFACTS: tuple[str, ...] = (
+    ARTIFACT_STATIONS,
+    ARTIFACT_LINES,
+    ARTIFACT_CORRIDORS,
+    ARTIFACT_INDEX,
+)
+
+# A station farther than this from its route's canonical shape means the shape
+# and the stop list disagree; strict builds reject it.
+MAX_STATION_SHAPE_DISTANCE_M = 500.0
 
 
 class StaticError(Exception):
@@ -112,6 +125,7 @@ class StaticDataset:
     platforms: tuple[Platform, ...]
     routes: tuple[Route, ...]
     shapes: tuple[Shape, ...]
+    corridors: tuple[CorridorSegment, ...]
     index: dict[str, Any]
 
 
@@ -230,13 +244,6 @@ def build_static(
         station_ids = _check_station_rows(station_rows)
         platform_to_station = _platform_station_map(platform_rows, station_ids, strict=strict)
         trips = _read_trips(gtfs, routes_by_id, strict=strict)
-        station_routes, stop_time_count = _aggregate_station_routes(
-            gtfs,
-            trips,
-            platform_to_station,
-            station_ids,
-            strict=strict,
-        )
         shape_points = _read_shape_points(gtfs)
         shapes = _select_canonical_shapes(
             trips,
@@ -244,6 +251,16 @@ def build_static(
             routes_by_id,
             strict=strict,
         )
+        canonical_trips = _canonical_trips(trips, shapes)
+        station_routes, stop_time_count, trip_stations = _aggregate_station_routes(
+            gtfs,
+            trips,
+            platform_to_station,
+            station_ids,
+            record=set(canonical_trips),
+            strict=strict,
+        )
+        station_orders = _station_orders(canonical_trips, trip_stations, strict=strict)
 
         kept_station_ids = (
             station_ids
@@ -255,9 +272,12 @@ def build_static(
             station_rows,
             platforms,
             station_routes,
+            _terminals(station_orders),
             strict=strict,
         )
         _validate_geometry(stations, shapes, strict=strict)
+        corridors = _build_corridors(shapes, station_orders, stations, strict=strict)
+        stations = _mark_transfers(stations, corridors)
 
         routes = tuple(sorted(routes_by_id.values(), key=lambda route: ROUTE_ORDER[route.route_id]))
         index = _build_index(routes, stations, platforms)
@@ -282,13 +302,14 @@ def build_static(
             artifacts=ARTIFACTS,
         )
 
-    _write_artifacts(output, stations, shapes, index, manifest)
+    _write_artifacts(output, stations, shapes, corridors, index, manifest)
     return StaticDataset(
         manifest=manifest,
         stations=stations,
         platforms=platforms,
         routes=routes,
         shapes=shapes,
+        corridors=corridors,
         index=index,
     )
 
@@ -439,13 +460,17 @@ def _aggregate_station_routes(
     platform_to_station: dict[str, str],
     station_ids: set[str],
     *,
+    record: set[str] | None = None,
     strict: bool,
-) -> tuple[dict[str, set[RouteId]], int]:
+) -> tuple[dict[str, set[RouteId]], int, dict[str, list[tuple[int, str]]]]:
+    """Aggregate station -> routes; also keep the stop order of ``record`` trips."""
     station_routes: dict[str, set[RouteId]] = defaultdict(set)
+    trip_stations: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    recorded = record or set()
     stop_time_count = 0
     for row in archive.iter_table(
         "stop_times.txt",
-        required_columns=["trip_id", "stop_id"],
+        required_columns=["trip_id", "stop_id", "stop_sequence"],
     ):
         stop_time_count += 1
         stop_id = row["stop_id"]
@@ -465,10 +490,62 @@ def _aggregate_station_routes(
                 raise StaticDataError(f"stop_times.txt references unknown trip {trip_id!r}")
             continue
         station_routes[station_id].add(trip.route_id)
+        if trip_id in recorded:
+            sequence = _parse_int(row["stop_sequence"], f"trip {trip_id} stop_sequence")
+            trip_stations[trip_id].append((sequence, station_id))
 
     if stop_time_count == 0:
         raise StaticDataError("stop_times.txt has no rows")
-    return dict(station_routes), stop_time_count
+    return dict(station_routes), stop_time_count, dict(trip_stations)
+
+
+ShapeKey = tuple[RouteId, Direction]
+
+
+def _canonical_trips(trips: dict[str, _Trip], shapes: tuple[Shape, ...]) -> dict[str, ShapeKey]:
+    """Trips that run on a canonical shape, keyed to that shape's route and direction."""
+    canonical = {(shape.route_id, shape.direction_id): shape.shape_id for shape in shapes}
+    return {
+        trip.trip_id: (trip.route_id, trip.direction_id)
+        for trip in trips.values()
+        if canonical.get((trip.route_id, trip.direction_id)) == trip.shape_id
+    }
+
+
+def _station_orders(
+    canonical_trips: dict[str, ShapeKey],
+    trip_stations: dict[str, list[tuple[int, str]]],
+    *,
+    strict: bool,
+) -> dict[ShapeKey, tuple[str, ...]]:
+    """The station order of each canonical shape, from its longest trip."""
+    best: dict[ShapeKey, tuple[str, ...]] = {}
+    # Sorted trip_ids plus a strict ">" keep the smallest trip_id among the
+    # longest stop lists, so rebuilds are deterministic.
+    for trip_id in sorted(canonical_trips):
+        key = canonical_trips[trip_id]
+        order: list[str] = []
+        for _, station_id in sorted(trip_stations.get(trip_id, [])):
+            if not order or order[-1] != station_id:
+                order.append(station_id)
+        if len(order) > len(best.get(key, ())):
+            best[key] = tuple(order)
+
+    orders = {key: order for key, order in best.items() if len(order) >= 2}
+    if strict:
+        missing = sorted(set(canonical_trips.values()) - set(orders))
+        if missing:
+            labels = ", ".join(f"{route_id}/{direction}" for route_id, direction in missing)
+            raise StaticDataError(f"no station order for canonical shapes: {labels}")
+    return orders
+
+
+def _terminals(station_orders: dict[ShapeKey, tuple[str, ...]]) -> dict[str, set[RouteId]]:
+    terminals: dict[str, set[RouteId]] = defaultdict(set)
+    for (route_id, _), order in station_orders.items():
+        terminals[order[0]].add(route_id)
+        terminals[order[-1]].add(route_id)
+    return dict(terminals)
 
 
 def _read_shape_points(
@@ -616,6 +693,7 @@ def _build_stations(
     station_rows: list[GtfsRow],
     platforms: tuple[Platform, ...],
     station_routes: dict[str, set[RouteId]],
+    terminals: dict[str, set[RouteId]],
     *,
     strict: bool,
 ) -> tuple[Station, ...]:
@@ -642,12 +720,145 @@ def _build_stations(
                     lon=_parse_float(row["stop_lon"], f"station {station_id} longitude"),
                     route_ids=ordered_routes,
                     platform_ids=tuple(platform_ids.get(station_id, [])),
+                    terminal_for=tuple(terminals.get(station_id, ())),
                 )
             )
         except ValidationError as exc:
             raise StaticDataError(f"invalid station record {station_id!r}: {exc}") from exc
     stations.sort(key=lambda station: station.station_id)
     return tuple(stations)
+
+
+@dataclass(frozen=True)
+class _Piece:
+    """One canonical shape's track between two consecutive stations."""
+
+    route_id: RouteId
+    direction_id: Direction
+    from_station_id: str
+    to_station_id: str
+    points: tuple[tuple[float, float], ...]
+
+
+def _build_corridors(
+    shapes: tuple[Shape, ...],
+    station_orders: dict[ShapeKey, tuple[str, ...]],
+    stations: tuple[Station, ...],
+    *,
+    strict: bool,
+) -> tuple[CorridorSegment, ...]:
+    """Split canonical shapes at stations and merge pieces shared by several routes.
+
+    Each segment takes its geometry and direction from a direction-0 piece when
+    one exists (lowest ``ROUTE_ORDER`` first). Routes that share track run the
+    same way in direction 0, so a corridor's segments are all drawn the same
+    way and per-route offsets stay on the same side from segment to segment.
+    """
+    coordinates = {station.station_id: (station.lon, station.lat) for station in stations}
+    pieces: dict[frozenset[str], list[_Piece]] = defaultdict(list)
+    for shape in shapes:
+        order = station_orders.get((shape.route_id, shape.direction_id))
+        if order is None:
+            continue
+        for piece in _cut_shape(shape, order, coordinates, strict=strict):
+            pieces[frozenset((piece.from_station_id, piece.to_station_id))].append(piece)
+
+    corridors: list[CorridorSegment] = []
+    for group in pieces.values():
+        reference = min(
+            group,
+            key=lambda piece: (piece.direction_id, ROUTE_ORDER[piece.route_id]),
+        )
+        try:
+            corridors.append(
+                CorridorSegment(
+                    from_station_id=reference.from_station_id,
+                    to_station_id=reference.to_station_id,
+                    route_ids=tuple(piece.route_id for piece in group),
+                    points=reference.points,
+                )
+            )
+        except ValidationError as exc:
+            raise StaticDataError(
+                f"invalid corridor {reference.from_station_id}-{reference.to_station_id}: {exc}"
+            ) from exc
+
+    if strict:
+        covered = {station_id for key in pieces for station_id in key}
+        uncovered = sorted(set(coordinates) - covered)
+        if uncovered:
+            raise StaticDataError(f"stations missing from corridors: {', '.join(uncovered)}")
+    corridors.sort(key=lambda corridor: corridor.segment_id)
+    return tuple(corridors)
+
+
+def _mark_transfers(
+    stations: tuple[Station, ...],
+    corridors: tuple[CorridorSegment, ...],
+) -> tuple[Station, ...]:
+    """Flag stations whose adjacent segments carry different sets of lines."""
+    route_sets: dict[str, set[tuple[RouteId, ...]]] = defaultdict(set)
+    for corridor in corridors:
+        route_sets[corridor.from_station_id].add(corridor.route_ids)
+        route_sets[corridor.to_station_id].add(corridor.route_ids)
+    return tuple(
+        station.model_copy(update={"is_transfer": len(route_sets.get(station.station_id, ())) > 1})
+        for station in stations
+    )
+
+
+def _cut_shape(
+    shape: Shape,
+    order: tuple[str, ...],
+    coordinates: dict[str, tuple[float, float]],
+    *,
+    strict: bool,
+) -> list[_Piece]:
+    """Cut ``shape`` at each station of ``order``, searching forward along the shape."""
+    points = shape.points
+    cuts: list[tuple[str, int]] = []
+    start = 0
+    for station_id in order:
+        station = coordinates.get(station_id)
+        if station is None:
+            continue
+        index = min(
+            range(start, len(points)),
+            key=lambda i: _distance_m(points[i], station),
+        )
+        distance = _distance_m(points[index], station)
+        if strict and distance > MAX_STATION_SHAPE_DISTANCE_M:
+            raise StaticDataError(
+                f"station {station_id} is {distance:.0f} m from shape {shape.shape_id}"
+            )
+        cuts.append((station_id, index))
+        start = index
+
+    pieces: list[_Piece] = []
+    for (from_id, from_index), (to_id, to_index) in itertools.pairwise(cuts):
+        piece_points = (
+            points[from_index : to_index + 1]
+            if to_index > from_index
+            else (coordinates[from_id], coordinates[to_id])
+        )
+        pieces.append(
+            _Piece(
+                route_id=shape.route_id,
+                direction_id=shape.direction_id,
+                from_station_id=from_id,
+                to_station_id=to_id,
+                points=tuple(piece_points),
+            )
+        )
+    return pieces
+
+
+def _distance_m(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Approximate distance in metres between two ``(lon, lat)`` points."""
+    mean_lat = math.radians((a[1] + b[1]) / 2)
+    dx = (a[0] - b[0]) * math.cos(mean_lat) * 111_320.0
+    dy = (a[1] - b[1]) * 110_540.0
+    return math.hypot(dx, dy)
 
 
 def _validate_geometry(
@@ -717,10 +928,20 @@ def _write_artifacts(
     output_dir: Path,
     stations: tuple[Station, ...],
     shapes: tuple[Shape, ...],
+    corridors: tuple[CorridorSegment, ...],
     index: dict[str, Any],
     manifest: StaticManifest,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        output_dir / ARTIFACT_CORRIDORS,
+        {
+            "type": "FeatureCollection",
+            "features": [
+                feature for corridor in corridors for feature in corridor.to_geojson_features()
+            ],
+        },
+    )
     _write_json(
         output_dir / ARTIFACT_STATIONS,
         {
@@ -816,6 +1037,7 @@ def _parse_feed_date(value: str) -> date | None:
 
 __all__ = [
     "ARTIFACTS",
+    "ARTIFACT_CORRIDORS",
     "ARTIFACT_INDEX",
     "ARTIFACT_LINES",
     "ARTIFACT_MANIFEST",

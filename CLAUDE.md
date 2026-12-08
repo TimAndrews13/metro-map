@@ -5,21 +5,29 @@ Project instructions for the metro-map repository.
 ## What this is
 
 A live map of the WMATA (DC) Metrorail and Metrobus systems. The project is
-built in phases. **We are currently in Phase 1, rail only.**
+built in phases. **We are currently in Phase 2: the live rail map. Still rail only.**
 
-## Current scope (Phase 1)
+## Current scope
 
-- Static rail GTFS ingest.
-- Live rail vehicle positions and service alerts.
-- Normalize WMATA data into our own models.
-- Serve a local snapshot over HTTP.
+Phase 1 (done): static rail GTFS ingest, live rail vehicle positions and service
+alerts, normalization into our own models, and a local HTTP API.
+
+Phase 2 (current): a browser map of the rail system served by the same app.
+
+- One page in `src/metro_map/web/` (vanilla ES modules, no build step), using
+  MapLibre GL JS from unpkg at a pinned exact version and OpenFreeMap street
+  tiles (no key).
+- Lines and stations styled after WMATA's printed system map: lines side by
+  side on shared track, bullseye transfer stations, lettered terminal badges.
+  Do not copy WMATA branding (logo or wordmark).
+- The browser calls only this server's `/api/*`, never WMATA.
 
 Do **not** add any of the following unless the user explicitly asks:
 
 - Bus data or bus feeds.
-- Arrival predictions (deferred until vehicle positions and alerts work).
-- Map rendering, basemaps, or front-end code.
+- Arrival predictions.
 - WebSocket/SSE streaming, deployment, or databases.
+- A front-end build toolchain (Node, bundlers, frameworks).
 
 ## Commands
 
@@ -31,7 +39,7 @@ uv run metro-map probe --dry-run
 uv run metro-map fetch-static  # download the rail GTFS archive
 uv run metro-map build-static  # write static GeoJSON/index artifacts
 uv run metro-map refresh-static  # fetch+build+promote a new feed only if WMATA has one
-uv run metro-map run           # refresh static, poll WMATA, serve GET /api/live
+uv run metro-map run           # refresh static, poll WMATA, serve the map at http://127.0.0.1:8000
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src
@@ -65,12 +73,33 @@ uv run pytest
 - `fixtures/` — captured raw responses for offline tests (gitignored).
 - Never commit `.zip`, `.pb`, or real API responses.
 
-## Definition of done for Phase 1
+## HTTP API
 
-`uv run metro-map run` polls WMATA, and `GET /api/live` returns current rail
-vehicle positions plus alerts with a fixed station/line GeoJSON layer. A failed
-upstream poll must keep the last good snapshot and mark it stale instead of
-crashing.
+- `GET /api/static`: stations, lines, corridors (GeoJSON), routes and platforms
+  lookups, and `static_status`. Fetch once; re-fetch when
+  `static_status.archive_sha256` changes.
+- `GET /api/live`: vehicles, alerts, freshness (`stale`, `vehicle_status`,
+  `alert_status`) and `static_status`. Polled every 15 s by the page.
+- `GET /`: the map page.
+
+Corridors (`rail-corridors.geojson`) split the canonical shapes into
+station-to-station segments, one feature per route, with a `slot` for drawing
+shared track side by side. Segments are drawn in the direction-0 travel
+direction, so offsets keep each line on the same side along a corridor. A
+station `is_transfer` where lines meet or split, not merely where several lines
+pass through.
+
+## Definition of done
+
+Phase 1 (met): `uv run metro-map run` polls WMATA and serves current rail
+vehicle positions and alerts, with fixed station/line layers. A failed upstream
+poll keeps the last good snapshot and marks it stale instead of crashing.
+
+Phase 2: http://127.0.0.1:8000 shows the six lines (side by side on shared
+track) and all stations on a street map, with live trains that update every
+15 s, a status bar (update time in New York time, stale and schedule warnings),
+an alerts panel, and a legend. If the server stops, the page keeps the last
+data and says the connection was lost.
 
 ## Static feed freshness
 
@@ -78,5 +107,6 @@ WMATA's rail GTFS feed covers only about ten days (`feed_info.txt`). `run`
 refreshes it at startup and every 6 hours with a conditional GET (WMATA returns
 304 when unchanged). A new feed is built in strict mode in a staging directory
 and promoted only if the build succeeds; otherwise the previous feed keeps
-serving. `/api/live` reports this in `static_status`, separately from the live
-`stale` flag.
+serving. A build from older code that lacks an artifact the current code serves
+is rebuilt even when WMATA reports no change. `/api/live` and `/api/static`
+report all this in `static_status`, separately from the live `stale` flag.

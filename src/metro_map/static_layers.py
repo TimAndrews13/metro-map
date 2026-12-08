@@ -12,13 +12,19 @@ import json
 import logging
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from metro_map.config import STATIC_CHECK_INTERVAL_SECONDS, STATIC_DIR
 from metro_map.models import StaticManifest, StaticStatus
-from metro_map.wmata.static import ARTIFACT_LINES, ARTIFACT_STATIONS
+from metro_map.wmata.static import (
+    ARTIFACT_CORRIDORS,
+    ARTIFACT_INDEX,
+    ARTIFACT_LINES,
+    ARTIFACT_STATIONS,
+)
 from metro_map.wmata.static_refresh import (
     RefreshResult,
     classify_feed,
@@ -38,37 +44,36 @@ class StaticLayerError(Exception):
     """The static layers on disk are missing or are not valid GeoJSON."""
 
 
-class StaticLayers:
-    """Thread-safe holder for the station and line GeoJSON layers."""
+@dataclass(frozen=True)
+class StaticBundle:
+    """One consistent set of static artifacts, swapped in as a unit."""
 
-    def __init__(
-        self,
-        stations: dict[str, Any],
-        lines: dict[str, Any],
-        manifest: StaticManifest | None,
-        *,
-        loaded_at: datetime | None = None,
-    ) -> None:
+    stations: dict[str, Any]
+    lines: dict[str, Any]
+    corridors: dict[str, Any]
+    index: dict[str, Any]
+    manifest: StaticManifest | None
+
+
+class StaticLayers:
+    """Thread-safe holder for the static artifacts the API serves."""
+
+    def __init__(self, bundle: StaticBundle, *, loaded_at: datetime | None = None) -> None:
         self._lock = threading.Lock()
-        self._stations = stations
-        self._lines = lines
-        self._manifest = manifest
+        self._bundle = bundle
         self._loaded_at = loaded_at or datetime.now(UTC)
         self._last_checked_at: datetime | None = None
         self._last_check_error: str | None = None
 
     @classmethod
     def from_directory(cls, directory: Path) -> StaticLayers:
-        stations, lines, manifest = load_layers(directory)
-        return cls(stations, lines, manifest)
+        return cls(load_layers(directory))
 
     def reload(self, directory: Path) -> None:
-        """Load layers from ``directory`` and swap them in; keep the old ones on error."""
-        stations, lines, manifest = load_layers(directory)
+        """Load artifacts from ``directory`` and swap them in; keep the old ones on error."""
+        bundle = load_layers(directory)
         with self._lock:
-            self._stations = stations
-            self._lines = lines
-            self._manifest = manifest
+            self._bundle = bundle
             self._loaded_at = datetime.now(UTC)
 
     def record_check(self, *, error: str | None, at: datetime | None = None) -> None:
@@ -76,14 +81,14 @@ class StaticLayers:
             self._last_checked_at = at or datetime.now(UTC)
             self._last_check_error = _clean_error(error) if error is not None else None
 
-    def layers(self) -> tuple[dict[str, Any], dict[str, Any]]:
+    def layers(self) -> StaticBundle:
         with self._lock:
-            return self._stations, self._lines
+            return self._bundle
 
     def status(self, *, now: datetime | None = None) -> StaticStatus:
         today = service_date(now)
         with self._lock:
-            manifest = self._manifest
+            manifest = self._bundle.manifest
             return StaticStatus(
                 state=classify_feed(
                     manifest.feed_end_date if manifest is not None else None,
@@ -205,13 +210,29 @@ class StaticRefresher:
             self.refresh_once()
 
 
-def load_layers(
-    directory: Path,
-) -> tuple[dict[str, Any], dict[str, Any], StaticManifest | None]:
-    """Read the station and line layers and the manifest from ``directory``."""
-    stations = _load_layer(directory / ARTIFACT_STATIONS, "stations")
-    lines = _load_layer(directory / ARTIFACT_LINES, "lines")
-    return stations, lines, read_manifest(directory)
+def load_layers(directory: Path) -> StaticBundle:
+    """Read every served static artifact and the manifest from ``directory``."""
+    return StaticBundle(
+        stations=_load_layer(directory / ARTIFACT_STATIONS, "stations"),
+        lines=_load_layer(directory / ARTIFACT_LINES, "lines"),
+        corridors=_load_layer(directory / ARTIFACT_CORRIDORS, "corridors"),
+        index=_load_index(directory / ARTIFACT_INDEX),
+        manifest=read_manifest(directory),
+    )
+
+
+def _load_index(path: Path) -> dict[str, Any]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise StaticLayerError(f"index not found: {path}; run refresh-static first") from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        raise StaticLayerError(f"cannot read index {path}: {exc}") from exc
+    if not isinstance(payload, dict) or not all(
+        isinstance(payload.get(key), dict) for key in ("routes", "stations", "platforms")
+    ):
+        raise StaticLayerError(f"index {path} lacks routes, stations, or platforms")
+    return payload
 
 
 def _load_layer(path: Path, name: str) -> dict[str, Any]:
@@ -242,6 +263,7 @@ def _describe_error(exc: BaseException) -> str:
 
 
 __all__ = [
+    "StaticBundle",
     "StaticLayerError",
     "StaticLayers",
     "StaticRefresher",

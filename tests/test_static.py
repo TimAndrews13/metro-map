@@ -401,8 +401,18 @@ def test_build_static_emits_all_artifacts(tmp_path: Path) -> None:
     assert manifest["artifacts"] == [
         "rail-stations.geojson",
         "rail-lines.geojson",
+        "rail-corridors.geojson",
         "rail-index.json",
     ]
+
+    corridors = read_json(output / "rail-corridors.geojson")
+    corridor_features = corridors["features"]
+    assert isinstance(corridor_features, list)
+    assert len(corridor_features) == 1  # one RED segment, A01 <-> B01, both directions merged
+    assert corridor_features[0]["properties"]["route_id"] == "RED"
+    assert corridor_features[0]["properties"]["slot"] == 0
+    assert metro["properties"]["terminal_for"] == ["RED"]
+    assert metro["properties"]["is_transfer"] is False
 
 
 def test_station_lines_are_aggregated_from_stop_times(tmp_path: Path) -> None:
@@ -519,6 +529,126 @@ def test_short_turn_shape_is_replaced_by_full_length_shape(tmp_path: Path) -> No
 
     assert direction_zero.shape_id == "S_LONG"
     assert direction_zero.trip_count == 1
+
+
+WEST, MIDDLE, EAST = (38.90, -77.03), (38.90, -77.02), (38.90, -77.01)
+
+
+def corridor_feed(
+    tmp_path: Path,
+    *,
+    silver_dir0_stops: tuple[str, ...] = ("A", "B", "C"),
+) -> Path:
+    """Three stations west to east. ORANGE runs A-B; SILVER runs A-B-C (shared A-B).
+
+    This mirrors the real system, where Silver shares track with Orange and then
+    continues on its own after the lines split.
+    """
+    position = {"A": WEST, "B": MIDDLE, "C": EAST}
+    station_code = {"A": "A01", "B": "B01", "C": "C01"}
+    stations = [
+        station_row(f"STN_{station_code[key]}", f"Station {key}", lat=lat, lon=lon)
+        for key, (lat, lon) in position.items()
+    ]
+    platforms = [
+        platform_row(f"PF_{station_code[key]}_1", f"STN_{station_code[key]}", lat=lat, lon=lon)
+        for key, (lat, lon) in position.items()
+    ]
+    patterns = {
+        ("ORANGE", "0"): ("A", "B"),
+        ("ORANGE", "1"): ("B", "A"),
+        ("SILVER", "0"): silver_dir0_stops,
+        ("SILVER", "1"): ("C", "B", "A"),
+    }
+    shapes: list[dict[str, str]] = []
+    trips: list[dict[str, str]] = []
+    stop_times: list[dict[str, str]] = []
+    for (route, direction), stops in patterns.items():
+        shape_id = f"S_{route}_{direction}"
+        trip_id = f"T_{route}_{direction}"
+        shapes.extend(shape_rows(shape_id, [position[stop] for stop in stops]))
+        trips.append(trip_row(trip_id, route_id=route, direction_id=direction, shape_id=shape_id))
+        stop_times.extend(
+            stop_time_row(trip_id, f"PF_{station_code[stop]}_1", index + 1)
+            for index, stop in enumerate(stops)
+        )
+    return write_archive(
+        tmp_path,
+        routes=("ORANGE", "SILVER"),
+        stations=stations,
+        platforms=platforms,
+        trips=trips,
+        stop_times=stop_times,
+        shapes=shapes,
+    )
+
+
+def test_shared_track_gets_side_by_side_slots(tmp_path: Path) -> None:
+    dataset = build_static(corridor_feed(tmp_path), output_dir=tmp_path / "static", strict=False)
+    by_pair = {
+        frozenset((corridor.from_station_id, corridor.to_station_id)): corridor
+        for corridor in dataset.corridors
+    }
+
+    assert len(dataset.corridors) == 2
+    shared = by_pair[frozenset(("STN_A01", "STN_B01"))]
+    assert shared.route_ids == ("ORANGE", "SILVER")
+    assert [shared.slot("ORANGE"), shared.slot("SILVER")] == [-0.5, 0.5]
+    silver_only = by_pair[frozenset(("STN_B01", "STN_C01"))]
+    assert silver_only.route_ids == ("SILVER",)
+    assert silver_only.slot("SILVER") == 0
+
+
+def test_corridors_follow_direction_zero(tmp_path: Path) -> None:
+    dataset = build_static(corridor_feed(tmp_path), output_dir=tmp_path / "static", strict=False)
+
+    # Both routes run west to east in direction 0, so every segment does too.
+    for corridor in dataset.corridors:
+        assert corridor.points[0][0] < corridor.points[-1][0]
+    assert {(c.from_station_id, c.to_station_id) for c in dataset.corridors} == {
+        ("STN_A01", "STN_B01"),
+        ("STN_B01", "STN_C01"),
+    }
+
+
+def test_branch_only_in_direction_one_is_still_drawn(tmp_path: Path) -> None:
+    # Like Silver's Largo branch: direction 0 stops at B, but direction 1 starts
+    # at C, so B-C exists only in direction 1 and must still be drawn.
+    archive = corridor_feed(tmp_path, silver_dir0_stops=("A", "B"))
+    dataset = build_static(archive, output_dir=tmp_path / "static", strict=False)
+    by_pair = {frozenset((c.from_station_id, c.to_station_id)): c for c in dataset.corridors}
+
+    branch = by_pair[frozenset(("STN_B01", "STN_C01"))]
+    assert branch.route_ids == ("SILVER",)
+    # No direction-0 piece exists, so it keeps direction 1's own orientation.
+    assert (branch.from_station_id, branch.to_station_id) == ("STN_C01", "STN_B01")
+
+
+def test_station_flags_mark_transfers_and_terminals(tmp_path: Path) -> None:
+    dataset = build_static(corridor_feed(tmp_path), output_dir=tmp_path / "static", strict=False)
+    by_id = {station.station_id: station for station in dataset.stations}
+
+    # Both lines start at A on one shared segment (like Greenbelt): not a transfer.
+    assert by_id["STN_A01"].is_transfer is False
+    assert by_id["STN_A01"].terminal_for == ("ORANGE", "SILVER")
+    # The lines split at B (like East Falls Church): a transfer.
+    assert by_id["STN_B01"].is_transfer is True
+    assert by_id["STN_B01"].terminal_for == ("ORANGE",)
+    assert by_id["STN_C01"].is_transfer is False
+    assert by_id["STN_C01"].terminal_for == ("SILVER",)
+
+
+def test_strict_build_rejects_station_far_from_its_shape(tmp_path: Path) -> None:
+    # A made-up station about 2 km north of the RED shape it is listed on.
+    archive = complete_feed(
+        tmp_path,
+        extra_stations=[station_row("STN_C01", "Far Away", lat=38.92, lon=-77.028)],
+        extra_platforms=[platform_row("PF_C01_1", "STN_C01", lat=38.92, lon=-77.028)],
+        extra_stop_times=[stop_time_row("T_RED_0", "PF_C01_1", 3)],
+    )
+
+    with pytest.raises(StaticDataError, match=r"STN_C01 is \d+ m from shape"):
+        build_static(archive, output_dir=tmp_path / "static", strict=True)
 
 
 def test_strict_build_accepts_complete_feed(tmp_path: Path) -> None:

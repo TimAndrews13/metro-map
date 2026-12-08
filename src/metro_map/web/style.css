@@ -1,0 +1,182 @@
+/* Full-screen map with floating cards: legend (top left), alerts (top right),
+   status (bottom left). Card styling echoes a printed system map: white,
+   black text, bold line badges. */
+
+:root {
+  --ink: #231f20;
+  --paper: #ffffff;
+  --muted: #6b6b6b;
+  --warn: #b25e00;
+  --bad: #b3261e;
+  --shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+  color: var(--ink);
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+}
+
+#map {
+  position: absolute;
+  inset: 0;
+}
+
+.card {
+  position: absolute;
+  z-index: 2;
+  background: var(--paper);
+  border-radius: 6px;
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  max-width: min(320px, calc(100vw - 24px));
+}
+
+.card-toggle {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+
+.card-toggle::after {
+  content: "▾";
+  margin-left: auto;
+  color: var(--muted);
+}
+
+.card-toggle[aria-expanded="false"]::after {
+  content: "▸";
+}
+
+.card-toggle[aria-expanded="false"] + .card-body {
+  display: none;
+}
+
+.card-body {
+  list-style: none;
+  margin: 0;
+  padding: 0 12px 10px;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+#legend {
+  top: 12px;
+  left: 12px;
+}
+
+#legend li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 3px 0;
+}
+
+.line-name {
+  font-weight: 700;
+}
+
+.terminals {
+  color: var(--muted);
+}
+
+.badge {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 0 0 1.5px var(--paper);
+}
+
+#alerts {
+  top: 12px;
+  right: 56px; /* clear of the zoom buttons */
+}
+
+#alerts li {
+  padding: 6px 0;
+  border-top: 1px solid #eee;
+}
+
+#alerts li:first-child {
+  border-top: 0;
+}
+
+.alert-header {
+  font-weight: 700;
+}
+
+.alert-body {
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+.count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: var(--warn);
+  color: var(--paper);
+  font-size: 11px;
+}
+
+#status {
+  bottom: 28px; /* above the map attribution */
+  left: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 12px;
+}
+
+.pill {
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--paper);
+}
+
+.pill.warn {
+  background: var(--warn);
+}
+
+.pill.bad {
+  background: var(--bad);
+}
+
+/* Train and station popups */
+.maplibregl-popup-content {
+  font-size: 13px;
+  padding: 10px 12px;
+}
+
+.popup-title {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.popup-row {
+  color: var(--muted);
+}

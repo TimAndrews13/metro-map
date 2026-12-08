@@ -84,7 +84,7 @@ def test_live_endpoint_includes_static_status(tmp_path: Path) -> None:
     assert body["static_status"]["state"] in {"valid", "expiring", "expired"}
     assert body["static_status"]["last_check_error"] is None
     # Static validity is reported separately and does not drive the live flag.
-    assert set(body) >= {"stale", "vehicles", "alerts", "stations", "lines", "static_status"}
+    assert set(body) >= {"stale", "vehicles", "alerts", "static_status"}
 
 
 # --- StaticRefresher -------------------------------------------------------------
@@ -101,7 +101,7 @@ def test_refresher_swaps_layers_into_running_app(tmp_path: Path) -> None:
     directory = write_layers_with_manifest(tmp_path)
     layers = StaticLayers.from_directory(directory)
     client = TestClient(api.create_app(LiveSnapshotStore(), layers=layers))
-    assert len(client.get("/api/live").json()["stations"]["features"]) == 1
+    assert len(client.get("/api/static").json()["stations"]["features"]) == 1
 
     # Simulate refresh_static promoting a new build into the same directory.
     stations = json.loads((directory / "rail-stations.geojson").read_text())
@@ -121,9 +121,11 @@ def test_refresher_swaps_layers_into_running_app(tmp_path: Path) -> None:
 
     assert refresher.refresh_once() is not None
 
-    body = client.get("/api/live").json()
+    body = client.get("/api/static").json()
     assert len(body["stations"]["features"]) == 2
     assert body["static_status"]["archive_sha256"] == SHA_B
+    # /api/live reports the new hash too, which is how the page knows to reload.
+    assert client.get("/api/live").json()["static_status"]["archive_sha256"] == SHA_B
     assert body["static_status"]["feed_end_date"] == "2026-12-21"
     assert body["static_status"]["last_checked_at"] is not None
     assert body["static_status"]["last_check_error"] is None
