@@ -47,6 +47,7 @@ from metro_map.models import (
     StaticManifest,
     Station,
 )
+from metro_map.wmata.corridors import split_shared_track
 from metro_map.wmata.gtfs import GtfsArchive, GtfsRow
 
 Direction = Literal[0, 1]
@@ -277,7 +278,10 @@ def build_static(
         )
         _validate_geometry(stations, shapes, strict=strict)
         corridors = _build_corridors(shapes, station_orders, stations, strict=strict)
+        # Transfers are judged on station-to-station track, before junctions
+        # are added: lines that split just past a station still split there.
         stations = _mark_transfers(stations, corridors)
+        corridors = split_shared_track(corridors)
 
         routes = tuple(sorted(routes_by_id.values(), key=lambda route: ROUTE_ORDER[route.route_id]))
         index = _build_index(routes, stations, platforms)
@@ -772,8 +776,8 @@ def _build_corridors(
         try:
             corridors.append(
                 CorridorSegment(
-                    from_station_id=reference.from_station_id,
-                    to_station_id=reference.to_station_id,
+                    from_node_id=reference.from_station_id,
+                    to_node_id=reference.to_station_id,
                     route_ids=tuple(piece.route_id for piece in group),
                     points=reference.points,
                 )
@@ -799,8 +803,8 @@ def _mark_transfers(
     """Flag stations whose adjacent segments carry different sets of lines."""
     route_sets: dict[str, set[tuple[RouteId, ...]]] = defaultdict(set)
     for corridor in corridors:
-        route_sets[corridor.from_station_id].add(corridor.route_ids)
-        route_sets[corridor.to_station_id].add(corridor.route_ids)
+        route_sets[corridor.from_node_id].add(corridor.route_ids)
+        route_sets[corridor.to_node_id].add(corridor.route_ids)
     return tuple(
         station.model_copy(update={"is_transfer": len(route_sets.get(station.station_id, ())) > 1})
         for station in stations

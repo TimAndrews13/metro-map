@@ -66,8 +66,6 @@ function byBand(perBand) {
   return ["interpolate", ["linear"], ["zoom"], ...stops];
 }
 
-const routeCount = ["length", ["get", "route_ids"]];
-
 // ---------------------------------------------------------------------------
 // Static layers
 
@@ -138,22 +136,22 @@ function ensureStaticLayers() {
     source: "stations",
     filter: ["in", ["get", "station_id"], ["literal", []]],
     paint: {
-      "circle-radius": byBand((w) => ["+", ["*", routeCount, w * 0.5], w * 2.2]),
+      "circle-radius": byBand((w) => w * 3),
       "circle-color": "rgba(178, 94, 0, 0.18)",
       "circle-stroke-color": "#B25E00",
       "circle-stroke-width": 2.5,
     },
   });
 
-  // Ordinary stations: white circle with a black outline, wide enough to
-  // cover every band that runs through the station.
+  // Ordinary stations: one size everywhere, whatever the number of lines,
+  // as on the printed map. Only transfer stations are larger.
   map.addLayer({
     id: "station-plain",
     type: "circle",
     source: "stations",
     filter: ["!", ["get", "is_transfer"]],
     paint: {
-      "circle-radius": byBand((w) => ["+", ["*", routeCount, w * 0.5], w * 0.35]),
+      "circle-radius": byBand((w) => w * 1.2),
       "circle-color": "#FFFFFF",
       "circle-stroke-color": INK,
       "circle-stroke-width": byBand((w) => Math.max(1.2, w * 0.3)),
@@ -307,28 +305,70 @@ function renderTrains(live) {
     geometry: { type: "Point", coordinates: [vehicle.lon, vehicle.lat] },
     properties: {
       ...vehicle,
-      color: vehicle.route_id ? routeColor(vehicle.route_id) : NON_REVENUE,
+      icon: vehicle.route_id && state.routes[vehicle.route_id] ? `train-${vehicle.route_id}` : "train-out",
+      // GTFS bearing: degrees clockwise from north. Unknown -> point north.
+      heading: vehicle.bearing ?? 0,
     },
   }));
   setSource("trains", { type: "FeatureCollection", features });
 
   if (!map.getLayer("trains")) {
+    ensureTrainImages();
     map.addLayer({
       id: "trains",
-      type: "circle",
+      type: "symbol",
       source: "trains",
-      paint: {
-        "circle-radius": byBand((w) => Math.max(4, w * 1.05)),
-        "circle-color": ["get", "color"],
-        "circle-stroke-color": "#FFFFFF",
-        "circle-stroke-width": 1.8,
+      layout: {
+        "icon-image": ["get", "icon"],
+        "icon-rotate": ["get", "heading"],
+        // Rotate with the map, so a train keeps pointing along its track.
+        "icon-rotation-alignment": "map",
+        "icon-size": ["interpolate", ["linear"], ["zoom"], 9, 0.55, 12, 0.85, 15, 1.25, 17, 1.6],
+        "icon-allow-overlap": true,
+        "icon-ignore-placement": true,
       },
     });
     map.on("click", "trains", showTrainPopup);
   }
   // Fade trains when the vehicle feed is stale, so old positions don't look live.
-  map.setPaintProperty("trains", "circle-opacity", live.vehicle_status.stale ? 0.45 : 1);
-  map.setPaintProperty("trains", "circle-stroke-opacity", live.vehicle_status.stale ? 0.45 : 1);
+  map.setPaintProperty("trains", "icon-opacity", live.vehicle_status.stale ? 0.45 : 1);
+}
+
+/**
+ * Train icons: a rounded rectangle pointing up (north), so `icon-rotate` by
+ * the GTFS bearing turns it to the direction of travel. A white stripe marks
+ * the front. Trains out of service are hollow, so they never look like Silver.
+ */
+function ensureTrainImages() {
+  const ratio = window.devicePixelRatio || 1;
+  const width = 10;
+  const height = 22;
+  const pad = 2;
+  const draw = (name, fill, stroke, hollow) => {
+    if (map.hasImage(name)) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = (width + pad * 2) * ratio;
+    canvas.height = (height + pad * 2) * ratio;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(ratio, ratio);
+    ctx.beginPath();
+    ctx.roundRect(pad, pad, width, height, 3);
+    ctx.fillStyle = hollow ? "#FFFFFF" : fill;
+    ctx.fill();
+    ctx.lineWidth = hollow ? 2 : 1.5;
+    ctx.strokeStyle = stroke;
+    ctx.stroke();
+    // Windshield stripe at the front (top) of the car.
+    ctx.fillStyle = hollow ? stroke : "#FFFFFF";
+    ctx.fillRect(pad + 2, pad + 3, width - 4, 2.5);
+    map.addImage(name, ctx.getImageData(0, 0, canvas.width, canvas.height), {
+      pixelRatio: ratio,
+    });
+  };
+  for (const [route, info] of Object.entries(state.routes)) {
+    draw(`train-${route}`, info.color, "#FFFFFF", false);
+  }
+  draw("train-out", NON_REVENUE, "#6B6B6B", true);
 }
 
 // ---------------------------------------------------------------------------

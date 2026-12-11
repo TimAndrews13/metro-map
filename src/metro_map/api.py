@@ -9,6 +9,8 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
+from starlette.types import Scope
 
 from metro_map.config import STATIC_CHECK_INTERVAL_SECONDS, STATIC_DIR, get_api_key
 from metro_map.live import LivePoller, LiveSnapshotStore
@@ -23,6 +25,20 @@ from metro_map.wmata.client import WmataClient
 
 # The map page: plain HTML/JS/CSS, no build step, shipped inside the package.
 WEB_DIR = Path(__file__).resolve().parent / "web"
+
+
+class _RevalidatedStaticFiles(StaticFiles):
+    """Serve the page with ``Cache-Control: no-cache``.
+
+    Without it, browsers may reuse a cached ``app.js`` without asking, so an
+    edited page keeps running old code after a reload. ``no-cache`` makes the
+    browser check the ETag on every load; unchanged files cost a 304.
+    """
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 class LiveConfigError(Exception):
@@ -76,7 +92,7 @@ def create_app(
         }
 
     # API routes are registered first, so they take precedence over the page.
-    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+    app.mount("/", _RevalidatedStaticFiles(directory=WEB_DIR, html=True), name="web")
     return app
 
 

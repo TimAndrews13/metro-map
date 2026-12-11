@@ -6,8 +6,10 @@
     <title>metro-map: live rail</title>
     <!-- MapLibre is pinned to an exact version; bump deliberately. -->
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.21.0/dist/maplibre-gl.css" />
-    <link rel="stylesheet" href="/style.css" />
-    <script type="module" src="/app.js"></script>
+    <!-- The ?v= query is only needed once, to replace copies browsers cached
+         before the server sent Cache-Control: no-cache. Leave it as is. -->
+    <link rel="stylesheet" href="/style.css?v=2" />
+    <script type="module" src="/app.js?v=2"></script>
   </head>
   <body>
     <div id="map" aria-label="Live map of the DC rail system"></div>

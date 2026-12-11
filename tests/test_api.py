@@ -233,12 +233,15 @@ def test_root_serves_the_map_page(tmp_path: Path) -> None:
     page = client.get("/")
     assert page.status_code == 200
     assert page.headers["content-type"].startswith("text/html")
-    assert '<script type="module" src="/app.js">' in page.text
+    assert '<script type="module" src="/app.js?v=2">' in page.text
 
+    assert page.headers["cache-control"] == "no-cache"
     for asset, content_type in (("/app.js", "javascript"), ("/style.css", "text/css")):
         response = client.get(asset)
         assert response.status_code == 200, asset
         assert content_type in response.headers["content-type"], asset
+        # Browsers must revalidate, or an edited app.js keeps running old code.
+        assert response.headers["cache-control"] == "no-cache", asset
 
 
 def test_unknown_api_path_is_a_404(tmp_path: Path) -> None:

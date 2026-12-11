@@ -586,7 +586,7 @@ def corridor_feed(
 def test_shared_track_gets_side_by_side_slots(tmp_path: Path) -> None:
     dataset = build_static(corridor_feed(tmp_path), output_dir=tmp_path / "static", strict=False)
     by_pair = {
-        frozenset((corridor.from_station_id, corridor.to_station_id)): corridor
+        frozenset((corridor.from_node_id, corridor.to_node_id)): corridor
         for corridor in dataset.corridors
     }
 
@@ -605,7 +605,7 @@ def test_corridors_follow_direction_zero(tmp_path: Path) -> None:
     # Both routes run west to east in direction 0, so every segment does too.
     for corridor in dataset.corridors:
         assert corridor.points[0][0] < corridor.points[-1][0]
-    assert {(c.from_station_id, c.to_station_id) for c in dataset.corridors} == {
+    assert {(c.from_node_id, c.to_node_id) for c in dataset.corridors} == {
         ("STN_A01", "STN_B01"),
         ("STN_B01", "STN_C01"),
     }
@@ -616,12 +616,12 @@ def test_branch_only_in_direction_one_is_still_drawn(tmp_path: Path) -> None:
     # at C, so B-C exists only in direction 1 and must still be drawn.
     archive = corridor_feed(tmp_path, silver_dir0_stops=("A", "B"))
     dataset = build_static(archive, output_dir=tmp_path / "static", strict=False)
-    by_pair = {frozenset((c.from_station_id, c.to_station_id)): c for c in dataset.corridors}
+    by_pair = {frozenset((c.from_node_id, c.to_node_id)): c for c in dataset.corridors}
 
     branch = by_pair[frozenset(("STN_B01", "STN_C01"))]
     assert branch.route_ids == ("SILVER",)
     # No direction-0 piece exists, so it keeps direction 1's own orientation.
-    assert (branch.from_station_id, branch.to_station_id) == ("STN_C01", "STN_B01")
+    assert (branch.from_node_id, branch.to_node_id) == ("STN_C01", "STN_B01")
 
 
 def test_station_flags_mark_transfers_and_terminals(tmp_path: Path) -> None:

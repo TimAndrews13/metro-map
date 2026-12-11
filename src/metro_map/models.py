@@ -98,6 +98,21 @@ ROUTE_ORDER: dict[RouteId, int] = {
     "ORANGE": 4,
     "SILVER": 5,
 }
+# Left-to-right order of lines drawn side by side on shared track, relative to
+# each corridor's direction-0 drawing direction (offsets go to the right). It
+# puts each line on the side where it later leaves the shared track: Orange
+# north and Blue south of Silver downtown (Stadium-Armory, Rosslyn), Blue west
+# of Yellow (Pentagon, King St), Yellow west of Green (L'Enfant Plaza).
+# Red never shares track. The one remaining crossing is Orange/Silver at East
+# Falls Church.
+BAND_ORDER: dict[RouteId, int] = {
+    "ORANGE": 0,
+    "SILVER": 1,
+    "BLUE": 2,
+    "YELLOW": 3,
+    "GREEN": 4,
+    "RED": 5,
+}
 
 Latitude = Annotated[float, Field(ge=-90.0, le=90.0)]
 Longitude = Annotated[float, Field(ge=-180.0, le=180.0)]
@@ -105,6 +120,8 @@ HexColor = Annotated[str, Field(pattern=r"^#[0-9A-F]{6}$")]
 StationCode = Annotated[str, Field(pattern=r"^[A-Z][0-9]{2}$")]
 StationId = Annotated[str, Field(pattern=r"^STN_[A-Z0-9_]+$")]
 PlatformId = Annotated[str, Field(pattern=r"^PF_[A-Z0-9_]+$")]
+# A corridor endpoint: a station, or a junction where shared track splits.
+NodeId = Annotated[str, Field(pattern=r"^(STN|JCT)_[A-Z0-9_]+$")]
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
@@ -266,15 +283,17 @@ class Shape(_FrozenModel):
 
 
 class CorridorSegment(_FrozenModel):
-    """One station-to-station piece of track and every route that runs on it.
+    """One piece of track between two nodes, and every route that runs on it.
 
-    ``points`` run in the direction-0 travel direction of the routes, so every
-    segment along a corridor is drawn the same way. Renderers offset each route
-    by :meth:`slot` line widths to draw shared track as parallel bands.
+    Nodes are stations (``STN_*``) or junctions (``JCT_*``), where shared
+    track splits between stations. ``points`` run in the direction-0 travel
+    direction of the routes, so every segment along a corridor is drawn the
+    same way. Renderers offset each route by :meth:`slot` line widths to draw
+    shared track as parallel bands.
     """
 
-    from_station_id: StationId
-    to_station_id: StationId
+    from_node_id: NodeId
+    to_node_id: NodeId
     route_ids: tuple[RouteId, ...] = Field(min_length=1)
     points: tuple[tuple[Longitude, Latitude], ...] = Field(min_length=2)
 
@@ -285,11 +304,12 @@ class CorridorSegment(_FrozenModel):
 
     @property
     def segment_id(self) -> str:
-        return f"{self.from_station_id}__{self.to_station_id}"
+        return f"{self.from_node_id}__{self.to_node_id}"
 
     def slot(self, route_id: RouteId) -> float:
-        """Position of ``route_id`` across the band, centred on zero."""
-        return self.route_ids.index(route_id) - (len(self.route_ids) - 1) / 2
+        """Position of ``route_id`` across the band (see ``BAND_ORDER``), centred on zero."""
+        ordered = sorted(self.route_ids, key=BAND_ORDER.__getitem__)
+        return ordered.index(route_id) - (len(ordered) - 1) / 2
 
     def to_geojson_features(self) -> list[dict[str, Any]]:
         coordinates = [[lon, lat] for lon, lat in self.points]
@@ -299,8 +319,8 @@ class CorridorSegment(_FrozenModel):
                 "geometry": {"type": "LineString", "coordinates": coordinates},
                 "properties": {
                     "segment_id": self.segment_id,
-                    "from_station_id": self.from_station_id,
-                    "to_station_id": self.to_station_id,
+                    "from_node_id": self.from_node_id,
+                    "to_node_id": self.to_node_id,
                     "route_id": route_id,
                     "line_code": ROUTE_TO_LINE[route_id],
                     "slot": self.slot(route_id),
@@ -543,6 +563,7 @@ class LiveSnapshot(_FrozenModel):
 
 
 __all__ = [
+    "BAND_ORDER",
     "LINE_TO_ROUTE",
     "ROUTE_ORDER",
     "ROUTE_TO_LINE",
