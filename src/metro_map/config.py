@@ -31,6 +31,9 @@ STATIC_EXPIRING_WITHIN_DAYS = 2
 
 RAIL_VEHICLE_POSITIONS_PATH = "/gtfs/rail-gtfsrt-vehiclepositions.pb"
 RAIL_ALERTS_PATH = "/gtfs/rail-gtfsrt-alerts.pb"
+RAIL_TRIP_UPDATES_PATH = "/gtfs/rail-gtfsrt-tripupdates.pb"
+# The station platform signs' next-train data (legacy JSON API).
+RAIL_PREDICTIONS_PATH = "/StationPrediction.svc/json/GetPrediction/All"
 
 
 def get_api_key() -> str | None:

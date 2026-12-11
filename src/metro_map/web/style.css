@@ -163,20 +163,173 @@ body {
   background: var(--bad);
 }
 
-/* Train and station popups */
+/* Popups */
 .maplibregl-popup-content {
   font-size: 13px;
+}
+
+/* Next-train signs, styled after the station platform signs: black panel,
+   amber LED-style text, red column headings. */
+.sign-popup {
+  --sign-bg: #0b0b0b;
+  --led: #ffb000;
+  --led-head: #ff4a2b;
+}
+
+.sign-popup .maplibregl-popup-content {
   padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--sign-bg);
+  color: var(--led);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
 }
 
-.popup-title {
+.sign-popup.maplibregl-popup-anchor-bottom .maplibregl-popup-tip,
+.sign-popup.maplibregl-popup-anchor-bottom-left .maplibregl-popup-tip,
+.sign-popup.maplibregl-popup-anchor-bottom-right .maplibregl-popup-tip {
+  border-top-color: var(--sign-bg);
+}
+
+.sign-popup.maplibregl-popup-anchor-top .maplibregl-popup-tip,
+.sign-popup.maplibregl-popup-anchor-top-left .maplibregl-popup-tip,
+.sign-popup.maplibregl-popup-anchor-top-right .maplibregl-popup-tip {
+  border-bottom-color: var(--sign-bg);
+}
+
+.sign-popup.maplibregl-popup-anchor-left .maplibregl-popup-tip {
+  border-right-color: var(--sign-bg);
+}
+
+.sign-popup.maplibregl-popup-anchor-right .maplibregl-popup-tip {
+  border-left-color: var(--sign-bg);
+}
+
+.sign-popup .maplibregl-popup-close-button {
+  color: #ccc;
+  font-size: 16px;
+}
+
+/* A hover sign must never catch the pointer, or it would flicker. */
+.sign-hover {
+  pointer-events: none;
+}
+
+.sign-title {
   display: flex;
-  gap: 6px;
+  gap: 5px;
   align-items: center;
+  margin: 0 16px 8px 0;
+  color: #fff;
+  font-size: 14px;
   font-weight: 700;
-  margin-bottom: 4px;
 }
 
-.popup-row {
-  color: var(--muted);
+.sign-title .badge,
+.sign-board-head .badge {
+  width: 16px;
+  height: 16px;
+  font-size: 10px;
+  box-shadow: none;
+}
+
+.sign-boards {
+  display: grid;
+  grid-template-columns: repeat(2, auto);
+  gap: 8px;
+}
+
+.sign-board {
+  padding: 5px 8px;
+  border: 1px solid #2c2c2c;
+  border-radius: 3px;
+  background: #000;
+}
+
+.sign-board-head {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  margin-bottom: 3px;
+  color: #bdbdbd;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.sign table {
+  border-collapse: collapse;
+  font-family: "Courier New", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 14px;
+  font-weight: 700;
+  text-shadow: 0 0 4px rgba(255, 176, 0, 0.55);
+}
+
+.sign th {
+  padding: 0 8px 2px 0;
+  color: var(--led-head);
+  font-size: 11px;
+  text-align: left;
+  text-shadow: 0 0 4px rgba(255, 74, 43, 0.5);
+}
+
+.sign td {
+  height: 19px;
+  padding: 0 8px 0 0;
+  white-space: nowrap;
+}
+
+.sign .dest {
+  min-width: 10ch;
+}
+
+.sign .min {
+  min-width: 3ch;
+  padding-right: 0;
+  text-align: right;
+}
+
+.sign .none {
+  color: #8a6a1f;
+}
+
+.ln-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 4px;
+  border-radius: 50%;
+  vertical-align: 1px;
+  box-shadow: none;
+}
+
+.blink {
+  animation: blink 1.4s steps(2, start) infinite;
+}
+
+@keyframes blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .blink {
+    animation: none;
+  }
+}
+
+.sign-empty {
+  padding: 4px 0;
+  color: #bdbdbd;
+  font-size: 12px;
+}
+
+.sign-foot {
+  margin-top: 6px;
+  color: #9a9a9a;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.sign-warn {
+  color: var(--led);
 }

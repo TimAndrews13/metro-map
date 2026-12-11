@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
 from starlette.types import Scope
 
+from metro_map.arrivals import StationBoard, TrainArrivals, station_board, train_arrivals
 from metro_map.config import STATIC_CHECK_INTERVAL_SECONDS, STATIC_DIR, get_api_key
 from metro_map.live import LivePoller, LiveSnapshotStore
 from metro_map.static_layers import (
@@ -91,6 +93,27 @@ def create_app(
             "static_status": static_layers.status().model_dump(mode="json"),
         }
 
+    @app.get("/api/stations/{station_id}/board")
+    def board(station_id: str) -> StationBoard:
+        """The station's platform signs: next trains on each track."""
+        station = static_layers.layers().index["stations"].get(station_id)
+        if station is None:
+            raise HTTPException(status_code=404, detail=f"unknown station {station_id}")
+        feed, status = store.predictions()
+        return station_board(station_id, station, feed, status)
+
+    @app.get("/api/trains/{vehicle_id}/next")
+    def next_stops(vehicle_id: str) -> TrainArrivals:
+        """A train's destination and its next stops with predicted minutes."""
+        now = datetime.now(UTC)
+        vehicle = next(
+            (v for v in store.snapshot(now=now).vehicles if v.vehicle_id == vehicle_id), None
+        )
+        if vehicle is None:
+            raise HTTPException(status_code=404, detail=f"unknown train {vehicle_id}")
+        feed, status = store.trip_updates(now=now)
+        return train_arrivals(vehicle, feed, status, index=static_layers.layers().index, now=now)
+
     # API routes are registered first, so they take precedence over the page.
     app.mount("/", _RevalidatedStaticFiles(directory=WEB_DIR, html=True), name="web")
     return app
@@ -103,12 +126,21 @@ def run_live_server(
     static_dir: Path | None = None,
     vehicle_interval: float = 15.0,
     alert_interval: float = 60.0,
+    prediction_interval: float = 20.0,
+    trip_update_interval: float = 30.0,
     static_check_interval: float = STATIC_CHECK_INTERVAL_SECONDS,
     timeout: float = 20.0,
     static_timeout: float = 60.0,
 ) -> int:
     """Refresh the static feed, poll WMATA in background threads, and serve the API."""
-    if vehicle_interval <= 0 or alert_interval <= 0 or static_check_interval <= 0:
+    intervals = (
+        vehicle_interval,
+        alert_interval,
+        prediction_interval,
+        trip_update_interval,
+        static_check_interval,
+    )
+    if any(interval <= 0 for interval in intervals):
         raise LiveConfigError("poll intervals must be positive")
 
     api_key = get_api_key()
@@ -142,6 +174,8 @@ def run_live_server(
                 kwargs={
                     "vehicle_interval": vehicle_interval,
                     "alert_interval": alert_interval,
+                    "prediction_interval": prediction_interval,
+                    "trip_update_interval": trip_update_interval,
                     "stop_event": stop_event,
                 },
                 name="wmata-poller",

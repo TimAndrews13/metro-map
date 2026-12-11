@@ -11,6 +11,8 @@ from google.transit import gtfs_realtime_pb2 as pb
 
 from metro_map.config import (
     RAIL_ALERTS_PATH,
+    RAIL_PREDICTIONS_PATH,
+    RAIL_TRIP_UPDATES_PATH,
     RAIL_VEHICLE_POSITIONS_PATH,
     WMATA_BASE_URL,
 )
@@ -163,3 +165,97 @@ def test_run_forever_rejects_non_positive_intervals() -> None:
         poller.run_forever(vehicle_interval=0)
     with pytest.raises(ValueError, match="positive"):
         poller.run_forever(alert_interval=-1)
+
+
+PREDICTION_URL = f"{WMATA_BASE_URL}{RAIL_PREDICTIONS_PATH}"
+TRIP_UPDATE_URL = f"{WMATA_BASE_URL}{RAIL_TRIP_UPDATES_PATH}"
+
+
+def make_trip_update_payload() -> bytes:
+    now = int(datetime.now(UTC).timestamp())
+    feed = pb.FeedMessage()
+    feed.header.gtfs_realtime_version = "2.0"
+    feed.header.timestamp = now
+    entity = feed.entity.add()
+    entity.id = "trip-entity-1"
+    update = entity.trip_update
+    update.trip.trip_id = "trip-1"
+    update.trip.route_id = "RED"
+    update.vehicle.id = "100"
+    stop = update.stop_time_update.add()
+    stop.stop_sequence = 1
+    stop.stop_id = "PF_A01_1"
+    stop.arrival.time = now + 120
+    return feed.SerializeToString()
+
+
+SIGN_PAYLOAD = {
+    "Trains": [
+        {
+            "Car": "8",
+            "Destination": "Glenmont",
+            "DestinationCode": "B11",
+            "DestinationName": "Glenmont",
+            "Group": "1",
+            "Line": "RD",
+            "LocationCode": "A01",
+            "LocationName": "Metro Center",
+            "Min": "3",
+        }
+    ]
+}
+
+
+@respx.mock
+def test_prediction_and_trip_update_polls_fill_the_store() -> None:
+    respx.get(PREDICTION_URL).mock(return_value=httpx.Response(200, json=SIGN_PAYLOAD))
+    respx.get(TRIP_UPDATE_URL).mock(
+        return_value=httpx.Response(200, content=make_trip_update_payload())
+    )
+    poller, store = make_poller()
+
+    assert poller.poll_predictions() is True
+    assert poller.poll_trip_updates() is True
+
+    predictions, prediction_status = store.predictions()
+    trips, trip_status = store.trip_updates()
+    assert predictions is not None and len(predictions.predictions) == 1
+    assert trips is not None and [trip.trip_id for trip in trips.trips] == ["trip-1"]
+    assert prediction_status.stale is False
+    assert trip_status.stale is False
+    snapshot = store.snapshot()
+    assert snapshot.prediction_status.available is True
+    assert snapshot.trip_update_status.available is True
+
+
+@respx.mock
+def test_failed_prediction_poll_keeps_last_good_signs() -> None:
+    respx.get(PREDICTION_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=SIGN_PAYLOAD),
+            httpx.Response(500),
+            httpx.Response(200, json={"Message": "no Trains here"}),
+        ]
+    )
+    poller, store = make_poller()
+
+    assert poller.poll_predictions() is True
+    assert poller.poll_predictions() is False
+    assert poller.poll_predictions() is False
+
+    predictions, status = store.predictions()
+    assert predictions is not None and len(predictions.predictions) == 1
+    assert status.stale is True
+    assert status.consecutive_failures == 2
+    assert status.last_error is not None and "PredictionError" in status.last_error
+    # Sign or arrival-time trouble does not mark train positions stale.
+    assert store.snapshot().vehicle_status.consecutive_failures == 0
+
+
+def test_run_forever_rejects_non_positive_prediction_intervals() -> None:
+    poller, _ = make_poller()
+
+    with pytest.raises(ValueError, match="positive"):
+        poller.run_forever(prediction_interval=0)
+    with pytest.raises(ValueError, match="positive"):
+        poller.run_forever(trip_update_interval=-1)

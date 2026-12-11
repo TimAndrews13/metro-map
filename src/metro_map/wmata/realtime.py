@@ -29,6 +29,9 @@ from metro_map.models import (
     ScheduleRelationship,
     ServiceAlert,
     ServiceClass,
+    StopTimeEstimate,
+    TripUpdate,
+    TripUpdateFeed,
     VehicleFeed,
     VehiclePosition,
     VehicleStopStatus,
@@ -130,6 +133,76 @@ def normalize_alerts(
         skipped=skipped,
         alerts=tuple(alerts),
     )
+
+
+def parse_trip_updates(
+    payload: bytes,
+    *,
+    received_at: datetime | None = None,
+) -> TripUpdateFeed:
+    """Decode and normalize a trip-update protobuf payload."""
+    return normalize_trip_updates(decode_feed(payload), received_at=received_at)
+
+
+def normalize_trip_updates(
+    feed: pb.FeedMessage,
+    *,
+    received_at: datetime | None = None,
+) -> TripUpdateFeed:
+    """Normalize every trip update that names a trip.
+
+    Stops without a predicted time, or that the trip skips, are left out.
+    """
+    feed_timestamp, received, stale, age = _feed_status(feed, received_at)
+    trips: list[TripUpdate] = []
+    skipped = 0
+
+    for entity in feed.entity:
+        if entity.is_deleted or not entity.HasField("trip_update"):
+            continue
+        update = entity.trip_update
+        try:
+            trips.append(
+                TripUpdate(
+                    trip_id=update.trip.trip_id,
+                    vehicle_id=update.vehicle.id or None,
+                    route_id=_canonical_route(update.trip.route_id or None),
+                    direction_id=_direction(update.trip),
+                    stops=tuple(_normalize_stop_times(update.stop_time_update)),
+                )
+            )
+        except ValidationError:
+            skipped += 1
+
+    trips.sort(key=lambda trip: trip.trip_id)
+    return TripUpdateFeed(
+        feed_timestamp=feed_timestamp,
+        received_at=received,
+        stale=stale,
+        age_seconds=age,
+        skipped=skipped,
+        trips=tuple(trips),
+    )
+
+
+def _normalize_stop_times(updates: Any) -> list[StopTimeEstimate]:
+    stops: list[StopTimeEstimate] = []
+    for update in updates:
+        if update.schedule_relationship == pb.TripUpdate.StopTimeUpdate.SKIPPED:
+            continue
+        # The origin stop has only a departure time; every other stop an arrival.
+        event = update.arrival if update.HasField("arrival") else update.departure
+        moment = _optional_timestamp(event.time) if event.time else None
+        if moment is None or not update.stop_id:
+            continue
+        stops.append(
+            StopTimeEstimate(
+                stop_id=update.stop_id,
+                stop_sequence=update.stop_sequence if update.HasField("stop_sequence") else None,
+                time=moment,
+            )
+        )
+    return stops
 
 
 def _normalize_vehicle(
@@ -357,7 +430,9 @@ __all__ = [
     "RealtimeError",
     "decode_feed",
     "normalize_alerts",
+    "normalize_trip_updates",
     "normalize_vehicle_positions",
     "parse_alerts",
+    "parse_trip_updates",
     "parse_vehicle_positions",
 ]

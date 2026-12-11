@@ -13,6 +13,11 @@ import {
 
 const STYLE_URL = "https://tiles.openfreemap.org/styles/positron";
 const POLL_MS = 15_000;
+// How often an open station sign re-asks for its board; the server polls the
+// sign feed every 20 s, so this keeps an open sign within ~30 s of WMATA's.
+const SIGN_REFRESH_MS = 10_000;
+const SIGN_ROWS = 3;
+const STATION_LAYERS = ["station-transfer-ring", "station-plain"];
 const INK = "#231F20";
 const NON_REVENUE = "#8A8A8A";
 const TIME_ZONE = "America/New_York";
@@ -32,9 +37,7 @@ const BAND = [
 const state = {
   routes: {}, // route_id -> {short_name, long_name, color, text_color, ...}
   platforms: {}, // platform_id -> {station_id, name, ...}
-  stationNames: {}, // station_id -> name
-  headsigns: {}, // `${route_id}/${direction}` -> headsign
-  terminalCount: {}, // route_id -> number of terminal stations
+  stationRoutes: {}, // station_id -> [route_id, ...]
   staticSha: null,
   live: null,
   lastOk: null,
@@ -74,22 +77,11 @@ async function loadStatic() {
   state.routes = data.routes;
   state.platforms = data.platforms;
   state.staticSha = data.static_status.archive_sha256;
-  state.stationNames = {};
+  state.stationRoutes = {};
   for (const feature of data.stations.features) {
-    state.stationNames[feature.properties.station_id] = feature.properties.name;
+    state.stationRoutes[feature.properties.station_id] = feature.properties.route_ids;
   }
-  state.headsigns = {};
-  for (const feature of data.lines.features) {
-    const { route_id: route, direction_id: direction, headsign } = feature.properties;
-    state.headsigns[`${route}/${direction}`] = headsign;
-  }
-  state.terminalCount = {};
-  for (const feature of data.stations.features) {
-    for (const route of feature.properties.terminal_for) {
-      state.terminalCount[route] = (state.terminalCount[route] ?? 0) + 1;
-    }
-  }
-
+  boardCache.clear();
   for (const feature of data.corridors.features) {
     feature.properties.color = routeColor(feature.properties.route_id);
   }
@@ -222,12 +214,11 @@ function ensureStaticLayers() {
     },
   });
 
-  map.on("click", "station-plain", showStationPopup);
-  map.on("click", "station-transfer-ring", showStationPopup);
-  for (const layer of ["station-plain", "station-transfer-ring", "trains"]) {
-    map.on("mouseenter", layer, () => (map.getCanvas().style.cursor = "pointer"));
-    map.on("mouseleave", layer, () => (map.getCanvas().style.cursor = ""));
-  }
+  map.on("mousemove", onPointerMove);
+  map.getCanvas().addEventListener("mouseleave", () => {
+    if (!stationSign?.pinned) closeStationSign();
+  });
+  map.on("click", onMapClick);
 }
 
 /** One badge feature per (terminal station, route), fanned out so they don't overlap. */
@@ -292,6 +283,7 @@ async function pollLive() {
     }
     renderTrains(live);
     renderAlerts(live);
+    refreshTrainSign();
   } catch (error) {
     console.warn("live poll failed; keeping last data", error);
     state.connected = false;
@@ -328,7 +320,6 @@ function renderTrains(live) {
         "icon-ignore-placement": true,
       },
     });
-    map.on("click", "trains", showTrainPopup);
   }
   // Fade trains when the vehicle feed is stale, so old positions don't look live.
   map.setPaintProperty("trains", "icon-opacity", live.vehicle_status.stale ? 0.45 : 1);
@@ -372,59 +363,232 @@ function ensureTrainImages() {
 }
 
 // ---------------------------------------------------------------------------
-// Popups
+// Signs: next-train boards styled like the station platform signs.
+//
+// Stations: hover shows the sign; click pins it (needed on touch screens,
+// which cannot hover). Trains: click shows the next stops.
 
-function showTrainPopup(event) {
-  const p = event.features[0].properties;
-  const route = p.route_id || null;
-  const title = route
-    ? `${badgeHtml(route)} ${escapeHtml(state.routes[route].long_name)} Line train`
-    : `Train ${escapeHtml(p.vehicle_id)} (${p.service_class === "non_revenue" ? "not in service" : "unassigned"})`;
+let stationSign = null; // {stationId, name, popup, pinned, timer}
+let trainSign = null; // {vehicleId, popup}
+const boardCache = new Map(); // station_id -> {at, data}
 
-  const rows = [];
-  const direction = p.direction_id === "" || p.direction_id == null ? null : Number(p.direction_id);
-  // Only name a destination when the line has one terminal per direction;
-  // Silver's eastbound trains split between Largo and New Carrollton.
-  const headsign = route != null && direction != null ? state.headsigns[`${route}/${direction}`] : null;
-  if (headsign && (state.terminalCount[route] ?? 0) <= 2) rows.push(`Toward ${escapeHtml(headsign)}`);
-  const next = stopName(p.stop_id);
-  if (next) rows.push(`${statusVerb(p.current_status)} ${escapeHtml(next)}`);
-  if (p.timestamp) rows.push(`Reported ${timeFormat.format(new Date(p.timestamp))}`);
-  rows.push(`Car ${escapeHtml(p.label || p.vehicle_id)}`);
+function onPointerMove(event) {
+  if (!map.getLayer("trains")) return;
+  const train = map.queryRenderedFeatures(event.point, { layers: ["trains"] })[0];
+  const station = train ? null : stationAt(event.point);
+  map.getCanvas().style.cursor = train || station ? "pointer" : "";
+  if (stationSign?.pinned) return;
+  // A train on top of a station wins, so clicking it isn't hidden by a sign.
+  const stationId = station?.properties.station_id ?? null;
+  if (stationId === (stationSign?.stationId ?? null)) return;
+  if (station) openStationSign(station, false);
+  else closeStationSign();
+}
 
-  new Popup({ closeButton: true })
-    .setLngLat(event.lngLat)
-    .setHTML(popupHtml(title, rows))
+function onMapClick(event) {
+  const train = map.queryRenderedFeatures(event.point, { layers: ["trains"] })[0];
+  if (train) {
+    if (!stationSign?.pinned) closeStationSign();
+    openTrainSign(train.properties.vehicle_id);
+    return;
+  }
+  const station = stationAt(event.point);
+  if (station) openStationSign(station, true);
+}
+
+function stationAt(point) {
+  const layers = STATION_LAYERS.filter((id) => map.getLayer(id));
+  return map.queryRenderedFeatures(point, { layers })[0] ?? null;
+}
+
+function openStationSign(feature, pinned) {
+  const { station_id: stationId, name } = feature.properties;
+  if (stationSign?.stationId === stationId && stationSign.pinned === pinned) return;
+  closeStationSign();
+  const popup = new Popup({
+    className: pinned ? "sign-popup" : "sign-popup sign-hover",
+    closeButton: pinned,
+    closeOnClick: pinned,
+    maxWidth: "none",
+    offset: 16,
+  })
+    .setLngLat(feature.geometry.coordinates)
+    .setHTML(stationSignHtml(stationId, name, cachedBoard(stationId)))
     .addTo(map);
+  const sign = { stationId, name, popup, pinned, timer: null };
+  popup.on("close", () => {
+    clearInterval(sign.timer);
+    if (stationSign === sign) stationSign = null;
+  });
+  stationSign = sign;
+  sign.timer = setInterval(() => updateStationSign(sign, true), SIGN_REFRESH_MS);
+  updateStationSign(sign, false);
 }
 
-function showStationPopup(event) {
-  const p = event.features[0].properties;
-  // GeoJSON array properties arrive as JSON strings in MapLibre events.
-  const routes = typeof p.route_ids === "string" ? JSON.parse(p.route_ids) : p.route_ids;
-  const title = `${escapeHtml(p.name)}`;
-  const rows = [routes.map(badgeHtml).join(" ")];
-  for (const alert of alertsForStation(p.station_id)) rows.push(`⚠ ${escapeHtml(alert.header_text)}`);
-  new Popup().setLngLat(event.lngLat).setHTML(popupHtml(title, rows)).addTo(map);
+function closeStationSign() {
+  stationSign?.popup.remove(); // fires "close", which clears the state
 }
 
-function popupHtml(title, rows) {
-  return `<div class="popup-title">${title}</div>${rows
-    .map((row) => `<div class="popup-row">${row}</div>`)
-    .join("")}`;
+async function updateStationSign(sign, force) {
+  const cached = boardCache.get(sign.stationId);
+  let data = cached?.data;
+  if (force || !cached || Date.now() - cached.at > SIGN_REFRESH_MS) {
+    try {
+      data = await getJson(`/api/stations/${encodeURIComponent(sign.stationId)}/board`);
+      boardCache.set(sign.stationId, { at: Date.now(), data });
+    } catch (error) {
+      console.warn("board fetch failed", error);
+      data = data ?? { error: true };
+    }
+  }
+  if (stationSign === sign) sign.popup.setHTML(stationSignHtml(sign.stationId, sign.name, data));
 }
 
-function statusVerb(status) {
-  if (status === "STOPPED_AT") return "Stopped at";
-  if (status === "INCOMING_AT") return "Arriving at";
-  return "Next stop:";
+function cachedBoard(stationId) {
+  return boardCache.get(stationId)?.data ?? null;
 }
 
-function stopName(stopId) {
-  if (!stopId) return null;
-  const platform = state.platforms[stopId];
-  const stationId = platform ? platform.station_id : stopId;
-  return state.stationNames[stationId] ?? platform?.name ?? null;
+function stationSignHtml(stationId, name, board) {
+  const routes = state.stationRoutes[stationId] ?? [];
+  const title = `<div class="sign-title">${escapeHtml(name)} ${routes.map(badgeHtml).join("")}</div>`;
+
+  let body;
+  if (!board) body = `<div class="sign-empty">Loading…</div>`;
+  else if (board.error) body = `<div class="sign-empty">Arrival times unavailable</div>`;
+  else if (board.boards.length === 0) body = `<div class="sign-empty">No trains predicted</div>`;
+  else {
+    const levels = new Set(board.boards.map((b) => b.location_code)).size;
+    body = `<div class="sign-boards">${board.boards.map((b) => trackBoardHtml(b, levels > 1)).join("")}</div>`;
+  }
+
+  const notes = [];
+  if (board?.status?.stale) notes.push(`<span class="sign-warn">Predictions may be out of date</span>`);
+  for (const alert of alertsForStation(stationId)) {
+    notes.push(`<span class="sign-warn">⚠ ${escapeHtml(alert.header_text)}</span>`);
+  }
+  return `<div class="sign">${title}${body}${signFoot(notes)}</div>`;
+}
+
+/** One track's sign. The heading names where its trains go, which tells the
+ *  direction better than WMATA's track number does. */
+function trackBoardHtml(board, showLines) {
+  const destinations = [
+    ...new Set(board.trains.filter((t) => t.route_id).map((t) => t.destination_name ?? t.destination)),
+  ];
+  const heading = destinations.length ? `To ${destinations.slice(0, 2).join(" / ")}` : `Track ${board.track}`;
+  const lines = showLines ? board.route_ids.map(badgeHtml).join("") : "";
+
+  const rows = board.trains.map(
+    (t) => `<tr>
+      <td class="ln">${lineCell(t.route_id)}</td>
+      <td class="car">${t.cars ?? "-"}</td>
+      <td class="dest">${escapeHtml(t.route_id ? t.destination : t.destination_name ?? t.destination)}</td>
+      <td class="min">${minuteCell(t.minutes, t.status)}</td>
+    </tr>`,
+  );
+  if (rows.length === 0) rows.push(`<tr><td colspan="4" class="none">No trains</td></tr>`);
+  while (rows.length < SIGN_ROWS) rows.push(`<tr><td colspan="4">&nbsp;</td></tr>`);
+
+  return `<div class="sign-board">
+    <div class="sign-board-head">${lines}${escapeHtml(heading)}</div>
+    <table>
+      <thead><tr><th>LN</th><th>CAR</th><th>DEST</th><th class="min">MIN</th></tr></thead>
+      <tbody>${rows.join("")}</tbody>
+    </table>
+  </div>`;
+}
+
+function lineCell(route) {
+  const info = state.routes[route];
+  if (!info) return "--";
+  return `<span class="ln-dot" style="background:${info.color}"></span>${escapeHtml(info.line_code)}`;
+}
+
+function minuteCell(minutes, status) {
+  if (status) return `<span class="blink">${status}</span>`;
+  return escapeHtml(minutes);
+}
+
+function signFoot(notes) {
+  return notes.length ? `<div class="sign-foot">${notes.join("<br>")}</div>` : "";
+}
+
+// Trains ---------------------------------------------------------------------
+
+function openTrainSign(vehicleId) {
+  trainSign?.popup.remove();
+  const vehicle = findVehicle(vehicleId);
+  if (!vehicle) return;
+  const popup = new Popup({ className: "sign-popup", maxWidth: "none", offset: 14 })
+    .setLngLat([vehicle.lon, vehicle.lat])
+    .setHTML(trainSignHtml(vehicle, null))
+    .addTo(map);
+  const sign = { vehicleId, popup };
+  popup.on("close", () => {
+    if (trainSign === sign) trainSign = null;
+  });
+  trainSign = sign;
+  refreshTrainSign();
+}
+
+/** Re-fetch the open train's next stops; called on click and on every poll. */
+async function refreshTrainSign() {
+  const sign = trainSign;
+  if (!sign) return;
+  const vehicle = findVehicle(sign.vehicleId);
+  if (!vehicle) {
+    sign.popup.setHTML(`<div class="sign"><div class="sign-empty">This train is no longer reported</div></div>`);
+    return;
+  }
+  sign.popup.setLngLat([vehicle.lon, vehicle.lat]); // follow the train
+  let data = null;
+  if (vehicle.service_class === "revenue") {
+    try {
+      data = await getJson(`/api/trains/${encodeURIComponent(vehicle.vehicle_id)}/next`);
+    } catch (error) {
+      console.warn("next-stop fetch failed", error);
+      data = { error: true };
+    }
+  } else {
+    data = { stops: [] };
+  }
+  if (trainSign === sign) sign.popup.setHTML(trainSignHtml(vehicle, data));
+}
+
+function trainSignHtml(vehicle, data) {
+  const route = vehicle.route_id;
+  const info = state.routes[route];
+  let title;
+  if (info) {
+    const to = data?.destination ? ` to ${escapeHtml(data.destination)}` : "";
+    title = `${badgeHtml(route)} ${escapeHtml(info.long_name)} Line${to}`;
+  } else {
+    title = vehicle.service_class === "non_revenue" ? "Train not in service" : "Unassigned train";
+  }
+
+  let body;
+  if (!info) body = "";
+  else if (!data) body = `<div class="sign-empty">Loading…</div>`;
+  else if (data.error) body = `<div class="sign-empty">Arrival times unavailable</div>`;
+  else if (data.stops.length === 0) body = `<div class="sign-empty">No upcoming stops reported</div>`;
+  else {
+    const rows = data.stops.map(
+      (stop) => `<tr><td class="dest">${escapeHtml(stop.name)}</td><td class="min">${minuteCell(stop.minutes, stop.status)}</td></tr>`,
+    );
+    body = `<div class="sign-board"><table>
+      <thead><tr><th>NEXT STOP</th><th class="min">MIN</th></tr></thead>
+      <tbody>${rows.join("")}</tbody>
+    </table></div>`;
+  }
+
+  const notes = [`Car ${escapeHtml(vehicle.label || vehicle.vehicle_id)}`];
+  if (vehicle.timestamp) notes.push(`Position reported ${timeFormat.format(new Date(vehicle.timestamp))}`);
+  if (data?.status?.stale) notes.push(`<span class="sign-warn">Arrival times may be out of date</span>`);
+  return `<div class="sign"><div class="sign-title">${title}</div>${body}${signFoot(notes)}</div>`;
+}
+
+function findVehicle(vehicleId) {
+  return state.live?.vehicles.find((v) => v.vehicle_id === vehicleId) ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +644,8 @@ function renderStatus() {
   if (!state.connected) pills.push(["bad", "Connection lost: showing last data"]);
   if (live?.vehicle_status.stale) pills.push(["warn", "Train positions are stale"]);
   if (live?.alert_status.stale) pills.push(["warn", "Alerts are stale"]);
+  if (live?.prediction_status.stale) pills.push(["warn", "Station signs are stale"]);
+  if (live?.trip_update_status.stale) pills.push(["warn", "Train arrival times are stale"]);
   const feed = live?.static_status;
   if (feed?.state === "expired") pills.push(["bad", `Schedule data expired ${feed.feed_end_date}`]);
   if (feed?.state === "expiring") pills.push(["warn", `Schedule data ends ${feed.feed_end_date}`]);

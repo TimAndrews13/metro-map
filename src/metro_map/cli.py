@@ -158,6 +158,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Alert poll interval in seconds (default: 60).",
     )
     run.add_argument(
+        "--prediction-interval",
+        type=float,
+        default=20.0,
+        help="Station sign (next train) poll interval in seconds (default: 20).",
+    )
+    run.add_argument(
+        "--trip-update-interval",
+        type=float,
+        default=30.0,
+        help="Trip update (train next stops) poll interval in seconds (default: 30).",
+    )
+    run.add_argument(
         "--static-check-interval",
         type=float,
         default=STATIC_CHECK_INTERVAL_SECONDS,
@@ -241,6 +253,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 static_dir=args.static_dir,
                 vehicle_interval=args.vehicle_interval,
                 alert_interval=args.alert_interval,
+                prediction_interval=args.prediction_interval,
+                trip_update_interval=args.trip_update_interval,
                 static_check_interval=args.static_check_interval,
             )
         except LiveConfigError as exc:

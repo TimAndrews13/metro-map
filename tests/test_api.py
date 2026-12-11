@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +15,12 @@ from metro_map.cli import build_parser
 from metro_map.live import LiveSnapshotStore
 from metro_map.models import (
     AlertFeed,
+    PredictionFeed,
     ServiceAlert,
+    StopTimeEstimate,
+    TrainPrediction,
+    TripUpdate,
+    TripUpdateFeed,
     VehicleFeed,
     VehiclePosition,
 )
@@ -103,8 +108,14 @@ def write_static_layers(tmp_path: Path) -> tuple[Path, dict[str, Any], dict[str,
     index: dict[str, Any] = {
         "schema_version": 1,
         "routes": {"RED": {"line_code": "RD", "short_name": "R", "color": "#C80F2D"}},
-        "stations": {"STN_A01": {"name": "Metro Center"}},
-        "platforms": {"PF_A01_1": {"station_id": "STN_A01", "name": "Metro Center"}},
+        "stations": {
+            "STN_A01": {"name": "Metro Center", "codes": ["A01"], "route_ids": ["RED"]},
+            "STN_A02": {"name": "Farragut North", "codes": ["A02"], "route_ids": ["RED"]},
+        },
+        "platforms": {
+            "PF_A01_1": {"station_id": "STN_A01", "name": "Metro Center"},
+            "PF_A02_C": {"station_id": "STN_A02", "name": "Farragut North"},
+        },
     }
     (directory / "rail-stations.geojson").write_text(json.dumps(stations))
     (directory / "rail-lines.geojson").write_text(json.dumps(lines))
@@ -257,3 +268,71 @@ def test_page_never_references_wmata_or_the_api_key() -> None:
         text = (api.WEB_DIR / name).read_text(encoding="utf-8").lower()
         assert "api.wmata.com" not in text, name
         assert "api_key" not in text, name
+
+
+def test_station_board_endpoint_serves_the_signs(tmp_path: Path) -> None:
+    directory, _, _ = write_static_layers(tmp_path)
+    now = datetime.now(UTC)
+    store = LiveSnapshotStore()
+    store.update_predictions(
+        PredictionFeed(
+            received_at=now,
+            feed_timestamp=now,
+            stale=False,
+            predictions=(
+                TrainPrediction(
+                    location_code="A01",
+                    group="2",
+                    route_id="RED",
+                    cars=8,
+                    destination="Shady Grv",
+                    status="BRD",
+                ),
+            ),
+        )
+    )
+    client = TestClient(api.create_app(store, static_dir=directory))
+
+    body = client.get("/api/stations/STN_A01/board").json()
+
+    assert body["name"] == "Metro Center"
+    assert [board["track"] for board in body["boards"]] == ["1", "2"]
+    assert body["boards"][0]["trains"] == []
+    assert body["boards"][1]["trains"][0]["status"] == "BRD"
+    assert body["status"]["stale"] is False
+    assert client.get("/api/stations/STN_NOPE/board").status_code == 404
+
+
+def test_train_next_stops_endpoint(tmp_path: Path) -> None:
+    directory, _, _ = write_static_layers(tmp_path)
+    now = datetime.now(UTC)
+    store = LiveSnapshotStore()
+    store.update_vehicles(make_vehicle_feed(now))
+    store.update_trip_updates(
+        TripUpdateFeed(
+            received_at=now,
+            feed_timestamp=now,
+            stale=False,
+            trips=(
+                TripUpdate(
+                    trip_id="trip-1",
+                    stops=(
+                        StopTimeEstimate(stop_id="PF_A01_1", time=now),
+                        StopTimeEstimate(stop_id="PF_A02_C", time=now + timedelta(minutes=3)),
+                    ),
+                ),
+            ),
+        )
+    )
+    client = TestClient(api.create_app(store, static_dir=directory))
+
+    body = client.get("/api/trains/100/next").json()
+
+    assert body["destination"] == "Farragut North"
+    # The test vehicle is STOPPED_AT PF_A01_1.
+    assert [(stop["name"], stop["status"]) for stop in body["stops"]] == [
+        ("Metro Center", "BRD"),
+        ("Farragut North", None),
+    ]
+    assert body["stops"][1]["minutes"] in (2, 3)
+    assert client.get("/api/trains/nope/next").status_code == 404

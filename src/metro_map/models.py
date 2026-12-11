@@ -517,6 +517,70 @@ class AlertFeed(_LiveFeed):
     alerts: tuple[ServiceAlert, ...] = ()
 
 
+PredictionStatus = Literal["ARR", "BRD"]
+
+
+class TrainPrediction(_FrozenModel):
+    """One row of a station's next-train sign (WMATA ``GetPrediction``).
+
+    ``location_code`` is a platform-level station code (Metro Center has
+    ``A01`` for Red and ``C01`` for Blue/Orange/Silver); ``group`` is the track
+    (``"1"`` or ``"2"``), i.e. the direction. ``minutes`` is ``None`` while the
+    sign shows ``ARR`` (arriving) or ``BRD`` (boarding), given in ``status``.
+    ``route_id`` is ``None`` for trains not in passenger service.
+    """
+
+    location_code: StationCode
+    group: Literal["1", "2"]
+    route_id: RouteId | None = None
+    cars: int | None = Field(default=None, ge=1, le=10)
+    destination: str = Field(min_length=1)
+    destination_name: str | None = None
+    destination_code: StationCode | None = None
+    minutes: int | None = Field(default=None, ge=0)
+    status: PredictionStatus | None = None
+
+    @model_validator(mode="after")
+    def _check_time(self) -> TrainPrediction:
+        if (self.minutes is None) == (self.status is None):
+            raise ValueError("exactly one of minutes and status must be set")
+        return self
+
+
+class PredictionFeed(_LiveFeed):
+    """Every station sign's predictions from one ``GetPrediction/All`` poll."""
+
+    predictions: tuple[TrainPrediction, ...] = ()
+
+
+class StopTimeEstimate(_FrozenModel):
+    """Predicted arrival (or, at a trip's origin, departure) at one stop."""
+
+    stop_id: str = Field(min_length=1)
+    stop_sequence: int | None = Field(default=None, ge=0)
+    time: AwareDatetime
+
+
+class TripUpdate(_FrozenModel):
+    """Stop-by-stop predictions for one trip (GTFS-Realtime trip updates).
+
+    ``stops`` are in travel order and include stops the train has already
+    passed; filter by time when showing what is next.
+    """
+
+    trip_id: str = Field(min_length=1)
+    vehicle_id: str | None = None
+    route_id: RouteId | None = None
+    direction_id: Literal[0, 1] | None = None
+    stops: tuple[StopTimeEstimate, ...] = ()
+
+
+class TripUpdateFeed(_LiveFeed):
+    """Normalized trip updates plus feed freshness."""
+
+    trips: tuple[TripUpdate, ...] = ()
+
+
 class FeedStatus(_FrozenModel):
     """Freshness and failure state for one last-good feed."""
 
@@ -560,6 +624,10 @@ class LiveSnapshot(_FrozenModel):
     vehicle_status: FeedStatus
     alerts: tuple[ServiceAlert, ...] = ()
     alert_status: FeedStatus
+    # Freshness only; the predictions themselves are served per station and
+    # per train. They do not affect ``stale``, which is about positions/alerts.
+    prediction_status: FeedStatus
+    trip_update_status: FeedStatus
 
 
 __all__ = [
@@ -579,6 +647,8 @@ __all__ = [
     "LiveSnapshot",
     "OccupancyStatus",
     "Platform",
+    "PredictionFeed",
+    "PredictionStatus",
     "Route",
     "RouteId",
     "ScheduleRelationship",
@@ -590,6 +660,10 @@ __all__ = [
     "StaticState",
     "StaticStatus",
     "Station",
+    "StopTimeEstimate",
+    "TrainPrediction",
+    "TripUpdate",
+    "TripUpdateFeed",
     "VehicleFeed",
     "VehiclePosition",
     "VehicleStopStatus",

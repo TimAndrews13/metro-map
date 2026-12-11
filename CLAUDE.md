@@ -21,11 +21,13 @@ Phase 2 (current): a browser map of the rail system served by the same app.
   side on shared track, bullseye transfer stations, lettered terminal badges.
   Do not copy WMATA branding (logo or wordmark).
 - The browser calls only this server's `/api/*`, never WMATA.
+- Arrival predictions, styled like the station platform signs: hovering a
+  station shows its next trains per track (clicking pins the sign); clicking a
+  train shows its next three stops.
 
 Do **not** add any of the following unless the user explicitly asks:
 
 - Bus data or bus feeds.
-- Arrival predictions.
 - WebSocket/SSE streaming, deployment, or databases.
 - A front-end build toolchain (Node, bundlers, frameworks).
 
@@ -80,7 +82,19 @@ uv run pytest
   `static_status.archive_sha256` changes.
 - `GET /api/live`: vehicles, alerts, freshness (`stale`, `vehicle_status`,
   `alert_status`) and `static_status`. Polled every 15 s by the page.
+- `GET /api/stations/{station_id}/board`: the station's platform signs, one
+  per track per level (Metro Center has four), from WMATA's `GetPrediction`
+  sign feed: line, cars, destination, minutes or `ARR`/`BRD`.
+- `GET /api/trains/{vehicle_id}/next`: a train's destination and next three
+  stops, from GTFS-RT trip updates (the only feed tied to a train).
 - `GET /`: the map page.
+
+`run` polls vehicles every 15 s, the sign feed every 20 s, trip updates every
+30 s and alerts every 60 s (about 14,400 WMATA calls a day, well under the
+50,000 limit). Sign or trip-update failures show in `prediction_status` and
+`trip_update_status` on `/api/live`; they do not set the live `stale` flag.
+Trip updates keep stops a train has already passed, so next stops are trimmed
+by the vehicle's stop sequence (or by time when it has none).
 
 Corridors (`rail-corridors.geojson`) split the canonical shapes into
 station-to-station segments, one feature per route, with a `slot` for drawing
@@ -98,7 +112,8 @@ poll keeps the last good snapshot and marks it stale instead of crashing.
 Phase 2: http://127.0.0.1:8000 shows the six lines (side by side on shared
 track) and all stations on a street map, with live trains that update every
 15 s, a status bar (update time in New York time, stale and schedule warnings),
-an alerts panel, and a legend. If the server stops, the page keeps the last
+an alerts panel, a legend, station signs on hover and train next stops on
+click. If the server stops, the page keeps the last
 data and says the connection was lost.
 
 ## Static feed freshness

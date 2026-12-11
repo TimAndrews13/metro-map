@@ -10,21 +10,31 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import cast
 
-from metro_map.config import RAIL_ALERTS_PATH, RAIL_VEHICLE_POSITIONS_PATH
+from metro_map.config import (
+    RAIL_ALERTS_PATH,
+    RAIL_PREDICTIONS_PATH,
+    RAIL_TRIP_UPDATES_PATH,
+    RAIL_VEHICLE_POSITIONS_PATH,
+)
 from metro_map.models import (
     AlertFeed,
     FeedStatus,
     LiveSnapshot,
+    PredictionFeed,
+    TripUpdateFeed,
     VehicleFeed,
 )
 from metro_map.wmata.client import WmataClient
+from metro_map.wmata.predictions import parse_predictions
 from metro_map.wmata.realtime import (
     STALE_AFTER_SECONDS,
     parse_alerts,
+    parse_trip_updates,
     parse_vehicle_positions,
 )
 
@@ -39,22 +49,24 @@ class LivePollError(Exception):
 
 @dataclass(frozen=True)
 class PollResult:
-    """Outcome of polling both live feeds once."""
+    """Outcome of polling every live feed once."""
 
     vehicles_ok: bool
     alerts_ok: bool
+    predictions_ok: bool = True
+    trip_updates_ok: bool = True
 
 
 @dataclass
 class _FeedState:
-    feed: VehicleFeed | AlertFeed | None = None
+    feed: VehicleFeed | AlertFeed | PredictionFeed | TripUpdateFeed | None = None
     updated_at: datetime | None = None
     last_error: str | None = None
     consecutive_failures: int = 0
 
 
 class LiveSnapshotStore:
-    """Thread-safe holder for the last good vehicle and alert feeds."""
+    """Thread-safe holder for the last good feed of each kind."""
 
     def __init__(self, *, stale_after_seconds: float = STALE_AFTER_SECONDS) -> None:
         if stale_after_seconds <= 0:
@@ -62,6 +74,8 @@ class LiveSnapshotStore:
         self._stale_after_seconds = stale_after_seconds
         self._vehicles = _FeedState()
         self._alerts = _FeedState()
+        self._predictions = _FeedState()
+        self._trip_updates = _FeedState()
         self._lock = threading.Lock()
 
     def update_vehicles(self, feed: VehicleFeed) -> None:
@@ -88,6 +102,42 @@ class LiveSnapshotStore:
             self._alerts.consecutive_failures += 1
             self._alerts.last_error = _clean_error(error)
 
+    def update_predictions(self, feed: PredictionFeed) -> None:
+        with self._lock:
+            self._predictions = _FeedState(feed=feed, updated_at=feed.received_at)
+
+    def update_trip_updates(self, feed: TripUpdateFeed) -> None:
+        with self._lock:
+            self._trip_updates = _FeedState(feed=feed, updated_at=feed.received_at)
+
+    def record_prediction_failure(self, error: str) -> None:
+        with self._lock:
+            self._predictions.consecutive_failures += 1
+            self._predictions.last_error = _clean_error(error)
+
+    def record_trip_update_failure(self, error: str) -> None:
+        with self._lock:
+            self._trip_updates.consecutive_failures += 1
+            self._trip_updates.last_error = _clean_error(error)
+
+    def predictions(
+        self, *, now: datetime | None = None
+    ) -> tuple[PredictionFeed | None, FeedStatus]:
+        """The last good station-sign predictions and their freshness."""
+        moment = _as_utc(now)
+        with self._lock:
+            feed = cast(PredictionFeed | None, self._predictions.feed)
+            return feed, self._status(self._predictions, moment)
+
+    def trip_updates(
+        self, *, now: datetime | None = None
+    ) -> tuple[TripUpdateFeed | None, FeedStatus]:
+        """The last good trip updates and their freshness."""
+        moment = _as_utc(now)
+        with self._lock:
+            feed = cast(TripUpdateFeed | None, self._trip_updates.feed)
+            return feed, self._status(self._trip_updates, moment)
+
     def snapshot(self, *, now: datetime | None = None) -> LiveSnapshot:
         """Return the current last-good state, recomputing freshness at ``now``."""
         moment = _as_utc(now)
@@ -96,6 +146,8 @@ class LiveSnapshotStore:
             alert_feed = cast(AlertFeed | None, self._alerts.feed)
             vehicle_status = self._status(self._vehicles, moment)
             alert_status = self._status(self._alerts, moment)
+            prediction_status = self._status(self._predictions, moment)
+            trip_update_status = self._status(self._trip_updates, moment)
             vehicles = vehicle_feed.vehicles if vehicle_feed is not None else ()
             alerts = alert_feed.alerts if alert_feed is not None else ()
 
@@ -106,6 +158,8 @@ class LiveSnapshotStore:
             vehicle_status=vehicle_status,
             alerts=alerts,
             alert_status=alert_status,
+            prediction_status=prediction_status,
+            trip_update_status=trip_update_status,
         )
 
     def _status(self, state: _FeedState, now: datetime) -> FeedStatus:
@@ -147,12 +201,14 @@ class LivePoller:
     def __init__(self, client: WmataClient, store: LiveSnapshotStore) -> None:
         self._client = client
         self._store = store
-        self._failures = {"vehicle": 0, "alert": 0}
+        self._failures = {"vehicle": 0, "alert": 0, "prediction": 0, "trip update": 0}
 
     def poll_once(self) -> PollResult:
         return PollResult(
             vehicles_ok=self.poll_vehicles(),
             alerts_ok=self.poll_alerts(),
+            predictions_ok=self.poll_predictions(),
+            trip_updates_ok=self.poll_trip_updates(),
         )
 
     def poll_vehicles(self) -> bool:
@@ -181,31 +237,65 @@ class LivePoller:
         self._log_success("alert")
         return True
 
+    def poll_predictions(self) -> bool:
+        try:
+            response, payload = self._client.get_json(RAIL_PREDICTIONS_PATH)
+            if response.status_code >= 400:
+                raise LivePollError(f"HTTP {response.status_code} for {RAIL_PREDICTIONS_PATH}")
+            if payload is None:
+                raise LivePollError(f"empty response for {RAIL_PREDICTIONS_PATH}")
+            feed = parse_predictions(payload)
+        except Exception as exc:  # noqa: BLE001 - one failed poll must not stop the service
+            error = _describe_error(exc)
+            self._store.record_prediction_failure(error)
+            self._log_failure("prediction", error)
+            return False
+        self._store.update_predictions(feed)
+        self._log_success("prediction")
+        return True
+
+    def poll_trip_updates(self) -> bool:
+        try:
+            payload = self._fetch(RAIL_TRIP_UPDATES_PATH)
+            feed = parse_trip_updates(payload)
+        except Exception as exc:  # noqa: BLE001 - one failed poll must not stop the service
+            error = _describe_error(exc)
+            self._store.record_trip_update_failure(error)
+            self._log_failure("trip update", error)
+            return False
+        self._store.update_trip_updates(feed)
+        self._log_success("trip update")
+        return True
+
     def run_forever(
         self,
         *,
         vehicle_interval: float = 15.0,
         alert_interval: float = 60.0,
+        prediction_interval: float = 20.0,
+        trip_update_interval: float = 30.0,
         stop_event: threading.Event | None = None,
     ) -> None:
-        """Poll on independent schedules until ``stop_event`` is set."""
-        if vehicle_interval <= 0 or alert_interval <= 0:
+        """Poll each feed on its own schedule until ``stop_event`` is set."""
+        schedule: list[tuple[float, Callable[[], bool]]] = [
+            (vehicle_interval, self.poll_vehicles),
+            (alert_interval, self.poll_alerts),
+            (prediction_interval, self.poll_predictions),
+            (trip_update_interval, self.poll_trip_updates),
+        ]
+        if any(interval <= 0 for interval, _ in schedule):
             raise ValueError("poll intervals must be positive")
 
         stop = stop_event if stop_event is not None else threading.Event()
-        next_vehicle = 0.0
-        next_alert = 0.0
+        due = [0.0] * len(schedule)
 
         while not stop.is_set():
             now = time.monotonic()
-            if now >= next_vehicle:
-                self.poll_vehicles()
-                next_vehicle = time.monotonic() + vehicle_interval
-            if now >= next_alert:
-                self.poll_alerts()
-                next_alert = time.monotonic() + alert_interval
-            wake_at = min(next_vehicle, next_alert)
-            stop.wait(max(0.0, wake_at - time.monotonic()))
+            for index, (interval, poll) in enumerate(schedule):
+                if now >= due[index]:
+                    poll()
+                    due[index] = time.monotonic() + interval
+            stop.wait(max(0.0, min(due) - time.monotonic()))
 
     def _log_failure(self, feed: str, error: str) -> None:
         """Warn when a feed starts failing; later failures in a row log at debug."""
